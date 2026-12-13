@@ -90,6 +90,7 @@ def plot_batching(res):
                         yerr=[y["lo"].to_numpy() / 1000, y["hi"].to_numpy() / 1000], color=SERIES[i % len(SERIES)],
                         marker="o", capsize=3, elinewidth=1, label=f"--parallel {p}")
         ax.set_yscale("log")
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
         ax.set_title(title, loc="left", fontsize=10)
         ax.set_xlabel("Served output tokens/s")
     axes[0].legend(loc="upper left")

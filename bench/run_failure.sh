@@ -37,7 +37,7 @@ VICTIM=0                      # index of the server that we kill
 
 mkdir -p "$OUT" "$(dirname "$CSV")"
 build_bins
-rm -f "$CSV" "$SUMMARY_CSV"
+[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV" "$SUMMARY_CSV"  # APPEND=1: add rows (chunked runs)
 write_meta "${CSV%.csv}.meta.json" failure FAKE="${FAKE:-0}" N_SERVERS="$N_SERVERS" THREADS="$THREADS" \
   PARALLEL="$PARALLEL" CTX="$CTX" MAX_QUEUE="$MAX_QUEUE" POLICY="$POLICY" RATE="$RATE" REPS="$REPS" \
   DURATION_S="$DURATION_S" KILL_AT_S="$KILL_AT_S" RESTART_AT_S="$RESTART_AT_S" MAX_TOKENS="$MAX_TOKENS" \
@@ -49,7 +49,7 @@ now() { "$PY" "$BENCH/failure.py" now; }
 backends=""
 for i in $(seq 0 $((N_SERVERS - 1))); do backends+="${backends:+,}http://127.0.0.1:$((BASE_PORT + i))"; done
 
-for rep in $(seq 1 "$REPS"); do
+for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these repetitions
   id="rep$rep"
   log "failure $id"
   pids=()

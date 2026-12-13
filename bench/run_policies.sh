@@ -37,7 +37,7 @@ BASE_PORT=18081
 
 mkdir -p "$OUT" "$(dirname "$CSV")"
 build_bins
-rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"  # APPEND=1: add rows (chunked runs)
 write_meta "${CSV%.csv}.meta.json" policies FAKE="${FAKE:-0}" N_SERVERS="$N_SERVERS" THREADS="$THREADS" \
   PARALLEL="$PARALLEL" CTX="$CTX" MAX_QUEUE="$MAX_QUEUE" POLICIES="${POLICIES[*]}" RATES="$RATES" REPS="$REPS" \
   DURATION_S="$DURATION_S" WARMUP_S="$WARMUP_S" THINK_S="$THINK_S" MAX_TOKENS="$MAX_TOKENS" \
@@ -47,7 +47,7 @@ backends=""
 for i in $(seq 0 $((N_SERVERS - 1))); do backends+="${backends:+,}http://127.0.0.1:$((BASE_PORT + i))"; done
 
 np=${#POLICIES[@]}
-for rep in $(seq 1 "$REPS"); do
+for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these repetitions
   for rate in $RATES; do
     for k in $(seq 0 $((np - 1))); do
       policy=${POLICIES[$(((k + rep - 1) % np))]}

@@ -1,0 +1,37 @@
+{
+ "suite": "batching",
+ "date_utc": "2026-12-13T10:00:55+00:00",
+ "git_commit": "8d8690e",
+ "machine": {
+  "cpu": "Apple M4",
+  "cores_total": "10",
+  "cores_performance": "4",
+  "cores_efficiency": "6",
+  "memory_gb": 16.0,
+  "os": "Darwin 27.0.0 (27.0.1)"
+ },
+ "software": {
+  "llama_cpp_tag": "b13235",
+  "llama_cpp_commit": "6790357",
+  "model": "Qwen2.5-0.5B-Instruct Q4_K_M",
+  "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+  "k6": "k6 v2.4.0 (commit/devel, go1.27.4, darwin/arm64)",
+  "go": "go version go1.27.5 darwin/arm64"
+ },
+ "config": {
+  "FAKE": "0",
+  "THREADS": "3",
+  "PARALLELS": "1 2 4 8",
+  "CTX_PER_SLOT": "2048",
+  "RATES": "0.5 1 2 4",
+  "REPS": "3",
+  "DURATION_S": "40",
+  "WARMUP_S": "10",
+  "GRACEFUL_S": "30",
+  "MAX_TOKENS": "64",
+  "WORKLOAD": "short",
+  "STREAM": "1",
+  "TARGET": "llama-server direct (no router)",
+  "LLAMA": "-ngl 0 --threads 3 --ctx-size PARALLEL*2048 --no-kv-unified --cont-batching"
+ }
+}

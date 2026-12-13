@@ -27,7 +27,7 @@ ROUTER_PORT=18000
 
 mkdir -p "$OUT" "$(dirname "$CSV")"
 build_bins
-rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"  # APPEND=1: add rows (chunked runs)
 write_meta "${CSV%.csv}.meta.json" router_overhead RATES="$RATES" REPS="$REPS" DURATION_S="$DURATION_S" \
   FAKE_TTFT="$FAKE_TTFT" FAKE_TPS="$FAKE_TPS" MAX_TOKENS="$MAX_TOKENS" STREAM=1 WORKLOAD=short \
   ROUTER="policy=least-outstanding max-inflight=100000 max-queue=100000" \
@@ -44,7 +44,7 @@ for t in "http://127.0.0.1:$FAKE_PORT" "http://127.0.0.1:$ROUTER_PORT"; do
   k6_run "$OUT/warmup.json" "$OUT/warmup.log" -e TARGET="$t" -e RATE=50 -e DURATION_S=5 -e MAX_TOKENS="$MAX_TOKENS"
 done
 
-for rep in $(seq 1 "$REPS"); do
+for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these repetitions
   for rate in $RATES; do
     if (( rep % 2 )); then order="direct router"; else order="router direct"; fi
     for target in $order; do

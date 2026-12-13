@@ -31,13 +31,13 @@ PORT=18091
 
 mkdir -p "$OUT" "$(dirname "$CSV")"
 [[ "${FAKE:-0}" == 1 ]] && build_bins
-rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"  # APPEND=1: add rows (chunked runs)
 write_meta "${CSV%.csv}.meta.json" batching FAKE="${FAKE:-0}" THREADS="$THREADS" PARALLELS="$PARALLELS" \
   CTX_PER_SLOT="$CTX_PER_SLOT" RATES="$RATES" REPS="$REPS" DURATION_S="$DURATION_S" WARMUP_S="$WARMUP_S" \
   GRACEFUL_S="$GRACEFUL_S" MAX_TOKENS="$MAX_TOKENS" WORKLOAD=short STREAM=1 TARGET="llama-server direct (no router)" \
   LLAMA="-ngl 0 --threads $THREADS --ctx-size PARALLEL*$CTX_PER_SLOT --no-kv-unified --cont-batching"
 
-for rep in $(seq 1 "$REPS"); do
+for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these repetitions
   for parallel in $PARALLELS; do
     ctx=$((parallel * CTX_PER_SLOT))
     log "batching rep$rep parallel=$parallel ctx=$ctx"
