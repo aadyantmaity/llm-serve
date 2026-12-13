@@ -21,10 +21,20 @@ CLUSTER=llm-serve-test
 NS=llm-serve
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
-LOAD_PORT=18000
-METRICS_PORT=19090
+# Override if another program uses these ports: LOAD_PORT=28500 scaler/e2e/kind.sh
+LOAD_PORT=${LOAD_PORT:-18000}
+METRICS_PORT=${METRICS_PORT:-19090}
 DEMAND_FILE=$WORK/demand
 PIDS=()
+
+# A busy port is a silent failure: fakeload cannot listen, and the scaler
+# polls the other program. Check before the slow cluster creation.
+for port in "$LOAD_PORT" "$METRICS_PORT"; do
+  if curl -s -m 1 -o /dev/null "127.0.0.1:$port"; then
+    echo "port $port is in use; set LOAD_PORT / METRICS_PORT to free ports" >&2
+    exit 1
+  fi
+done
 
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
