@@ -1,0 +1,24 @@
+# Scrape config for the in-cluster Prometheus.
+#
+# No kubernetes_sd_configs: that needs a ClusterRole to list pods. The
+# headless Service already gives one A record for each ready llama-server
+# pod, so dns_sd_configs finds the replicas with no RBAC.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: router
+    static_configs:
+      - targets: ["router.llm-serve.svc.cluster.local:8000"]
+
+  - job_name: scaler
+    static_configs:
+      - targets: ["scaler.llm-serve.svc.cluster.local:9090"]
+
+  - job_name: llama-server
+    dns_sd_configs:
+      - names: ["llama-server-headless.llm-serve.svc.cluster.local"]
+        type: A
+        port: 8080
+        refresh_interval: 5s

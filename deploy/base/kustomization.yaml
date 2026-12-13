@@ -1,0 +1,25 @@
+# Base: everything that is the same in kind and GKE.
+# The overlays set the images, the node placement and the sizes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Puts every object in llm-serve. The DNS names in router.yaml, scaler.yaml
+# and prometheus.yml depend on this namespace.
+namespace: llm-serve
+
+labels:
+  - pairs: {app.kubernetes.io/part-of: llm-serve}
+
+resources:
+  - namespace.yaml
+  - scaler-rbac.yaml
+  - llama-server.yaml
+  - router.yaml
+  - scaler.yaml
+  - prometheus.yaml
+
+# The generator adds a hash of the content to the ConfigMap name. A change of
+# prometheus.yml thus changes the pod template and restarts Prometheus.
+configMapGenerator:
+  - name: prometheus-config
+    files: [prometheus.yml]

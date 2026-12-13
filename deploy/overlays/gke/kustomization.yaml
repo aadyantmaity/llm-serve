@@ -1,0 +1,32 @@
+# GKE overlay: Artifact Registry images, llama-server on its own node pool.
+#
+#   make push deploy          (do not run `kubectl apply -k` on this directory)
+#
+# The image tag is the placeholder TAG. Kustomize has no variables, by design.
+# `make deploy` renders this overlay and replaces ":TAG" with the git commit
+# that `make push` built. Thus a deploy always names an exact image.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+images:
+  - {name: router, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/router, newTag: TAG}
+  - {name: scaler, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/scaler, newTag: TAG}
+  - {name: llama-server, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/llama-server, newTag: TAG}
+
+patches:
+  # llama-server runs only on the "llama" node pool (e2-standard-4,
+  # autoscaled from 0). That pool has the taint workload=llama:NoSchedule,
+  # so no other pod uses its CPUs. The router, the scaler and Prometheus stay
+  # on the always-on "system" pool. See docs/design/deploy.md.
+  - target: {kind: Deployment, name: llama-server}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value: {cloud.google.com/gke-nodepool: llama}
+      - op: add
+        path: /spec/template/spec/tolerations
+        value:
+          - {key: workload, operator: Equal, value: llama, effect: NoSchedule}

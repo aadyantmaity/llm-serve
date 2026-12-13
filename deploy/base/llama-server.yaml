@@ -1,0 +1,91 @@
+# llama-server: the model replicas. The scaler owns the replica count.
+#
+# NO `replicas` FIELD, on purpose. The scaler changes spec.replicas through
+# the scale subresource. If this file had `replicas: N`, each `kubectl apply`
+# would set the count back to N. Without the field:
+#   - first create: the API server uses the default, 1 replica. The scaler
+#     then takes it to 0 after IDLE_TO_ZERO with no traffic.
+#   - later applies: kubectl does not own the field, so it keeps the
+#     scaler's value.
+# See docs/design/deploy.md, "The replicas field".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-server
+  labels: {app: llama-server}
+spec:
+  selector:
+    matchLabels: {app: llama-server}
+  strategy:
+    # Add the new pod before the old one stops: no capacity gap in a rollout.
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata:
+      labels: {app: llama-server}
+    spec:
+      # llama-server stops at once on SIGTERM; it does not drain. The preStop
+      # sleep below is the drain window, so the grace period must be longer.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: llama-server
+          image: llama-server
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            # THREADS must equal the CPU limit (3). More threads than CPUs
+            # makes the CFS quota stop threads that the others wait for.
+            - {name: LLAMA_ARG_THREADS, value: "3"}
+            # Slots. The router MAX_INFLIGHT_PER_BACKEND and the scaler
+            # TARGET_PER_REPLICA use the same number.
+            - {name: LLAMA_ARG_N_PARALLEL, value: "4"}
+            - {name: LLAMA_ARG_CTX_SIZE, value: "8192"}
+            - {name: LLAMA_ARG_ENDPOINT_METRICS, value: "1"}
+          resources:
+            # Sized for ONE pod on an e2-standard-4 node (3.92 CPU allocatable,
+            # about 0.3 CPU for GKE DaemonSets). requests == limits gives the
+            # Guaranteed QoS class: the pod is the last to be evicted.
+            requests: {cpu: "3", memory: 2Gi}
+            limits: {cpu: "3", memory: 2Gi}
+          # startupProbe: allows up to 60 s for the model load. The other
+          # probes start only after it succeeds, so a slow load (cold page
+          # cache on a new node) does not cause a liveness kill.
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 1
+            failureThreshold: 60
+          # readinessProbe: /health is 200 only when the model is loaded.
+          # Ready pods are the only A records of the headless Service, so
+          # this decides when the router can see the pod.
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 2
+            failureThreshold: 2
+          # livenessProbe: restarts a server that hangs. It is slow and
+          # tolerant (30 s of failures), because a busy CPU server can answer
+          # /health late, and a restart costs a cold start.
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # At termination Kubernetes removes the pod from the Service at
+            # the same time it runs preStop. In 15 s the router drops the pod
+            # (DNS refresh each 2 s) and running requests complete.
+            preStop:
+              exec: {command: ["sleep", "15"]}
+---
+# Headless Service: DNS gives one A record for each READY pod. The router
+# reads these records each 2 s (BACKEND_DNS) and balances itself. A normal
+# ClusterIP Service would hide the pods behind one virtual IP, and the
+# router could not count per-pod slots or queues.
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama-server-headless
+  labels: {app: llama-server}
+spec:
+  clusterIP: None
+  selector: {app: llama-server}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

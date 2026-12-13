@@ -1,0 +1,49 @@
+# Scaler. One replica (no leader election, see docs/design/scaler.md).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scaler
+  labels: {app: scaler}
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: a rolling update runs the old and the new
+  # scaler at the same time, and two scalers can cancel their decisions.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: scaler}
+  template:
+    metadata:
+      labels: {app: scaler}
+    spec:
+      # The ServiceAccount, Role and RoleBinding are in scaler-rbac.yaml.
+      serviceAccountName: scaler
+      containers:
+        - name: scaler
+          image: scaler
+          ports:
+            - {name: metrics, containerPort: 9090}
+          env:
+            # The defaults are in the scaler code. The kind overlay sets
+            # shorter windows.
+            - name: ROUTER_LOAD_URL
+              value: http://router.llm-serve.svc.cluster.local:8000/internal/load
+            - {name: MIN_REPLICAS, value: "0"}
+            - {name: MAX_REPLICAS, value: "4"}
+            - {name: TARGET_PER_REPLICA, value: "4"}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+---
+# Only for Prometheus: a stable name for the metrics endpoint.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scaler
+  labels: {app: scaler}
+spec:
+  selector: {app: scaler}
+  ports:
+    - {name: metrics, port: 9090, targetPort: metrics}

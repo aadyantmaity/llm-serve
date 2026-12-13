@@ -1,0 +1,56 @@
+# Router. Exactly ONE replica, on purpose:
+#   - the router keeps the per-backend queues and in-flight counts in memory;
+#   - the scaler reads demand from one router through the Service. With two
+#     routers, each poll would see only the part of the load on one of them.
+# More routers need a shared load signal (for example a sum in Prometheus).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+  labels: {app: router}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: router}
+  template:
+    metadata:
+      labels: {app: router}
+    spec:
+      # SHUTDOWN_TIMEOUT (30 s) for running streams, plus a margin.
+      terminationGracePeriodSeconds: 35
+      containers:
+        - name: router
+          image: router
+          ports:
+            - {name: http, containerPort: 8000}
+          env:
+            - name: BACKEND_DNS
+              value: llama-server-headless.llm-serve.svc.cluster.local:8080
+            - {name: ROUTING_POLICY, value: least-outstanding}
+            # Same as LLAMA_ARG_N_PARALLEL.
+            - {name: MAX_INFLIGHT_PER_BACKEND, value: "4"}
+            # Hold requests at 0 replicas. It must be longer than a cold start
+            # on a new node (about 1-2 min on GKE). See deploy.md.
+            - {name: COLD_START_TIMEOUT, value: 180s}
+            - {name: SHUTDOWN_TIMEOUT, value: 30s}
+          resources:
+            # No CPU limit: a throttled proxy adds latency to every token.
+            requests: {cpu: 200m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+  labels: {app: router}
+spec:
+  selector: {app: router}
+  ports:
+    - {name: http, port: 8000, targetPort: http}
