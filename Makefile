@@ -30,17 +30,29 @@ LLAMA_MAX_NODES ?= 3
 # 40 GB pd-balanced boot disk on each node. pd-balanced counts as SSD quota
 # (SSD_TOTAL_GB = 250). The GKE default, 100 GB, would need 400 GB for 4 nodes.
 DISK_GB         ?= 40
-# Quotas of the free-trial project (us-west1). `make up` runs check-quota and
-# refuses a configuration that can go above one of them.
-#   E2_CPUS = 8 (CPUS_ALL_REGIONS = 12), SSD_TOTAL_GB = 250,
-#   IN_USE_ADDRESSES = 4 (one external IPv4 address for each node),
-#   PREEMPTIBLE_CPUS = 0.
-VCPU_LIMIT      ?= 8
-SSD_LIMIT_GB    ?= 250
-IP_LIMIT        ?= 4
+# Quotas of the project (us-west1, read on 2026-12-14, paid account).
+# `make up` runs check-quota and refuses a configuration that can go above
+# one of them. Override a value if the quota changes (make up CPU_LIMIT_ALL=24).
+#   CPUS_ALL_REGIONS = 12   the binding CPU limit for all machine families
+#   CPUS (us-west1)  = 32
+#   per family: E2_CPUS 8, C2D_CPUS 32, C3_CPUS 8, N2_CPUS 32, N2D_CPUS 8
+#   IN_USE_ADDRESSES = 4    one external IPv4 address for each node
+#   SSD_TOTAL_GB     = 250  pd-balanced boot disks count as SSD
+#   PREEMPTIBLE_CPUS = 0
+CPU_LIMIT_ALL    ?= 12
+CPU_LIMIT_REGION ?= 32
+CPU_LIMIT_e2     ?= 8
+CPU_LIMIT_c2d    ?= 32
+CPU_LIMIT_c3     ?= 8
+CPU_LIMIT_n2     ?= 32
+CPU_LIMIT_n2d    ?= 8
+SSD_LIMIT_GB     ?= 250
+IP_LIMIT         ?= 4
 # SPOT=1: the llama pool uses Spot VMs (about 70% cheaper, but Google can
 # stop a node with 30 s notice). PREEMPTIBLE_CPUS is 0 in this project, so
 # Spot nodes possibly cannot start. Not verified. See docs/design/deploy.md.
+# LLAMA_MACHINE: e2-standard-2 (default, comparable with the results) or,
+# for example, c2d-standard-2 (faster cores, about 0.09 USD/h, approximate).
 SPOT            ?= 0
 # Empty: the Cloud Build default machine (free tier). Example: e2-highcpu-8.
 BUILD_MACHINE   ?=
@@ -117,41 +129,60 @@ kind-down: ## Delete the kind cluster
 	kind delete cluster --name $(KIND_CLUSTER)
 
 # ---- GKE (costs money) -----------------------------------------------------------
-# vCPUs of a machine type: the number at the end (e2-standard-2 -> 2);
-# e2-micro, e2-small and e2-medium have 2 vCPUs.
-vcpus = $(if $(filter e2-micro e2-small e2-medium,$(1)),2,$(lastword $(subst -, ,$(1))))
+# vCPUs of a machine type <family>-<type>-<vCPUs> (e2-standard-2 -> 2,
+# c2d-standard-4 -> 4). e2-micro, e2-small and e2-medium have 2 vCPUs.
+# Other names (for example custom types) give no value, and check-quota stops.
+vcpus  = $(if $(filter e2-micro e2-small e2-medium,$(1)),2,$(if $(word 4,$(subst -, ,$(1))),,$(word 3,$(subst -, ,$(1)))))
+family = $(firstword $(subst -, ,$(1)))
+SYSTEM_FAMILY := $(call family,$(SYSTEM_MACHINE))
+LLAMA_FAMILY  := $(call family,$(LLAMA_MACHINE))
+# Approximate on-demand us-west1 price for each vCPU-hour, by family. Used
+# only for the cost text of `make up`. Verify before you continue.
+PRICE_VCPU_e2  ?= 0.0335
+PRICE_VCPU_c2d ?= 0.0454
 
 check-quota: ## Refuse a cluster that can go above the project quotas
 	@sys=$(call vcpus,$(SYSTEM_MACHINE)); llama=$(call vcpus,$(LLAMA_MACHINE)); \
 	if ! [[ $$sys =~ ^[0-9]+$$ && $$llama =~ ^[0-9]+$$ ]]; then \
 	  echo "ERROR: cannot get the vCPU count of $(SYSTEM_MACHINE) or $(LLAMA_MACHINE)."; exit 1; fi; \
+	if [[ -z "$(CPU_LIMIT_$(SYSTEM_FAMILY))" || -z "$(CPU_LIMIT_$(LLAMA_FAMILY))" ]]; then \
+	  echo "ERROR: no CPU quota is known for the family of $(SYSTEM_MACHINE) or $(LLAMA_MACHINE). Set CPU_LIMIT_<family>."; exit 1; fi; \
 	nodes=$$(( 1 + $(LLAMA_MAX_NODES) )); \
 	cpu=$$(( sys + llama * $(LLAMA_MAX_NODES) )); \
+	if [[ "$(SYSTEM_FAMILY)" == "$(LLAMA_FAMILY)" ]]; then fam_llama=$$cpu; fam_sys=$$cpu; \
+	else fam_llama=$$(( llama * $(LLAMA_MAX_NODES) )); fam_sys=$$sys; fi; \
 	ssd=$$(( nodes * $(DISK_GB) )); \
 	fail=0; \
-	if (( cpu > $(VCPU_LIMIT) )); then fail=1; \
-	  echo "ERROR: $$cpu vCPUs: 1 x $(SYSTEM_MACHINE) ($$sys) + $(LLAMA_MAX_NODES) x $(LLAMA_MACHINE) ($$llama each). Quota: $(VCPU_LIMIT)."; fi; \
+	if (( cpu > $(CPU_LIMIT_ALL) )); then fail=1; \
+	  echo "ERROR: $$cpu vCPUs: 1 x $(SYSTEM_MACHINE) ($$sys) + $(LLAMA_MAX_NODES) x $(LLAMA_MACHINE) ($$llama each). Quota CPUS_ALL_REGIONS: $(CPU_LIMIT_ALL)."; fi; \
+	if (( cpu > $(CPU_LIMIT_REGION) )); then fail=1; \
+	  echo "ERROR: $$cpu vCPUs in the region. Quota CPUS: $(CPU_LIMIT_REGION)."; fi; \
+	if (( fam_llama > $(CPU_LIMIT_$(LLAMA_FAMILY)) )); then fail=1; \
+	  echo "ERROR: $$fam_llama $(LLAMA_FAMILY) vCPUs. Quota for the $(LLAMA_FAMILY) family: $(CPU_LIMIT_$(LLAMA_FAMILY))."; fi; \
+	if [[ "$(SYSTEM_FAMILY)" != "$(LLAMA_FAMILY)" ]] && (( fam_sys > $(CPU_LIMIT_$(SYSTEM_FAMILY)) )); then fail=1; \
+	  echo "ERROR: $$fam_sys $(SYSTEM_FAMILY) vCPUs. Quota for the $(SYSTEM_FAMILY) family: $(CPU_LIMIT_$(SYSTEM_FAMILY))."; fi; \
 	if (( ssd > $(SSD_LIMIT_GB) )); then fail=1; \
 	  echo "ERROR: $$ssd GB of SSD disk: $$nodes nodes x $(DISK_GB) GB pd-balanced. Quota: $(SSD_LIMIT_GB) GB."; fi; \
 	if (( nodes > $(IP_LIMIT) )); then fail=1; \
-	  echo "ERROR: $$nodes external IPv4 addresses: one for each node. Quota: $(IP_LIMIT)."; fi; \
+	  echo "ERROR: $$nodes external IPv4 addresses: one for each node. Quota IN_USE_ADDRESSES: $(IP_LIMIT)."; fi; \
 	if (( fail )); then \
 	  echo "       Decrease LLAMA_MAX_NODES, LLAMA_MACHINE or DISK_GB. Nothing was created."; exit 1; fi; \
-	echo "Quota check (maximum use): $$cpu of $(VCPU_LIMIT) vCPUs, $$ssd of $(SSD_LIMIT_GB) GB SSD, $$nodes of $(IP_LIMIT) IP addresses."
+	echo "Quota check (maximum use): $$cpu of $(CPU_LIMIT_ALL) vCPUs, $$fam_llama of $(CPU_LIMIT_$(LLAMA_FAMILY)) $(LLAMA_FAMILY) vCPUs, $$ssd of $(SSD_LIMIT_GB) GB SSD, $$nodes of $(IP_LIMIT) IP addresses."
 
 up: check-quota ## Create the GKE cluster (asks for confirmation; prints the cost)
 	@$(if $(SPOT_FLAG),echo "WARNING: SPOT=1. The PREEMPTIBLE_CPUS quota of this project is 0. Spot nodes possibly cannot start. Use SPOT=0 if the llama pool stays at 0 nodes.",true)
 	@echo "This creates in project $(PROJECT), zone $(ZONE):"
 	@echo "  1. GKE Standard zonal cluster '$(CLUSTER)'."
 	@echo "     Fee: 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster."
-	@echo "  2. Node pool 'default-pool' (system): 1 x $(SYSTEM_MACHINE), always on.  About 0.07 USD/h."
+	@echo "  2. Node pool 'default-pool' (system): 1 x $(SYSTEM_MACHINE), always on.  About $$(awk 'BEGIN{printf "%.2f", $(call vcpus,$(SYSTEM_MACHINE))*$(or $(PRICE_VCPU_$(SYSTEM_FAMILY)),0)}') USD/h."
 	@echo "     It runs the GKE system pods, the router, the scaler and Prometheus."
-	@echo "  3. Node pool 'llama': $(LLAMA_MACHINE), autoscaled 0..$(LLAMA_MAX_NODES)$(if $(SPOT_FLAG), (Spot; not verified on a free trial),)."
-	@echo "     About $(if $(SPOT_FLAG),0.02,0.07) USD/h for each node. It has 0 nodes when no llama-server pod runs."
-	@echo "  Total: about 0.07 USD/h when idle, about $(if $(SPOT_FLAG),0.13,0.27) USD/h at $(LLAMA_MAX_NODES) llama nodes."
+	@echo "  3. Node pool 'llama': $(LLAMA_MACHINE), autoscaled 0..$(LLAMA_MAX_NODES)$(if $(SPOT_FLAG), (Spot; not verified),)."
+	@echo "     About $$(awk 'BEGIN{printf "%.2f", $(call vcpus,$(LLAMA_MACHINE))*$(or $(PRICE_VCPU_$(LLAMA_FAMILY)),0)*$(if $(SPOT_FLAG),0.3,1)}') USD/h for each node$(if $(PRICE_VCPU_$(LLAMA_FAMILY)),, (no price known for $(LLAMA_FAMILY): shown as 0)). It has 0 nodes when no llama-server pod runs."
+	@echo "  Total: about $$(awk 'BEGIN{printf "%.2f", $(call vcpus,$(SYSTEM_MACHINE))*$(or $(PRICE_VCPU_$(SYSTEM_FAMILY)),0)}') USD/h when idle, about $$(awk 'BEGIN{printf "%.2f", $(call vcpus,$(SYSTEM_MACHINE))*$(or $(PRICE_VCPU_$(SYSTEM_FAMILY)),0) + $(LLAMA_MAX_NODES)*$(call vcpus,$(LLAMA_MACHINE))*$(or $(PRICE_VCPU_$(LLAMA_FAMILY)),0)*$(if $(SPOT_FLAG),0.3,1)}') USD/h at $(LLAMA_MAX_NODES) llama nodes."
 	@echo "  Add about 0.01 USD/h for each node for its $(DISK_GB) GB disk and its external IPv4 address."
 	@echo "  The prices are approximate us-west1 list prices. Verify them before you continue."
-	@echo "  The free-trial credits (300 USD) expire on 2027-03-14. Run 'make down' at the end of every session."
+	@echo "  Paid account: the remaining free-trial credit is used first, then the card. A budget alert is set."
+	@echo "  Run 'make down' at the end of every session."
 	@read -r -p "Create these resources? [y/N] " a; [[ $$a == [yY] ]] || { echo "Stopped. Nothing was created."; exit 1; }
 	$(GCLOUD) container clusters create $(CLUSTER) --zone $(ZONE) \
 	  --release-channel regular \

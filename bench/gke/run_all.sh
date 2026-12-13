@@ -29,7 +29,7 @@ log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
 echo "make bench-gke: suites: $SUITES"
 echo "It runs: make push (only missing images), make up, make deploy, the suites, plots, make down."
-echo "Expected cluster time: about $EST_MIN min. At most about 0.27 USD/h for the nodes (3 llama nodes)"
+echo "Expected cluster time: about $EST_MIN min. At most about 0.27 USD/h for the nodes (3 e2-standard-2 llama nodes; more for c2d)"
 echo "plus 0.10 USD/h cluster fee: about $(python3 -c "print(round(($EST_MIN/60)*0.37, 2))") USD in total."
 echo "The prices are approximate. make down always runs at the end."
 read -r -p "Continue? [y/N] " a
