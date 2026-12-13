@@ -15,6 +15,7 @@ import (
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
 	"github.com/aadyantmaity/llm-serve/router/internal/config"
+	"github.com/aadyantmaity/llm-serve/router/internal/discovery"
 	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
 	"github.com/aadyantmaity/llm-serve/router/internal/proxy"
 )
@@ -36,14 +37,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	if len(cfg.Backends) == 0 {
-		return errors.New("only BACKENDS is supported so far")
+	// Discovery keeps the pool's backend set current in the background.
+	var disc discovery.Discoverer = discovery.Static{Addrs: cfg.Backends}
+	if cfg.BackendDNS != "" {
+		d, err := discovery.NewDNS(cfg.BackendDNS, cfg.DNSInterval)
+		if err != nil {
+			return fmt.Errorf("BACKEND_DNS: %w", err)
+		}
+		disc = d
 	}
-	b, err := backend.New(cfg.Backends[0])
-	if err != nil {
-		return err
-	}
-	mux := proxy.NewServer(b, cfg.Policy, metrics.New()).Handler()
+	pool := backend.NewPool()
+	go disc.Run(ctx, pool.Update)
+
+	mux := proxy.NewServer(pool, cfg.Policy, metrics.New()).Handler()
 
 	srv := &http.Server{
 		Addr:    cfg.ListenAddr,

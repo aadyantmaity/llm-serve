@@ -7,11 +7,9 @@ import (
 	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
 )
 
-func newTestServer(t *testing.T, addr string) *Server {
+func newTestServer(t *testing.T, addrs ...string) *Server {
 	t.Helper()
-	b, err := backend.New(addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return NewServer(b, "test", metrics.New())
+	pool := backend.NewPool()
+	pool.Update(addrs)
+	return NewServer(pool, "test", metrics.New())
 }

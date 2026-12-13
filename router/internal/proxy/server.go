@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
@@ -24,15 +25,16 @@ const maxBodyBytes = 8 << 20
 
 // Server is the router's HTTP handler.
 type Server struct {
-	backend   *backend.Backend
+	pool      *backend.Pool
+	next      atomic.Uint64 // round-robin counter (until routing policies exist)
 	policy    string
 	transport http.RoundTripper
 	metrics   *metrics.Metrics
 }
 
-// NewServer returns a Server that sends every request to b.
-func NewServer(b *backend.Backend, policy string, m *metrics.Metrics) *Server {
-	return &Server{backend: b, policy: policy, transport: NewTransport(), metrics: m}
+// NewServer returns a Server that sends requests to the backends in pool.
+func NewServer(pool *backend.Pool, policy string, m *metrics.Metrics) *Server {
+	return &Server{pool: pool, policy: policy, transport: NewTransport(), metrics: m}
 }
 
 // NewTransport returns the HTTP transport used for backend requests.
@@ -114,13 +116,19 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 // the status sent to the client, the backend used ("none" if no backend
 // was reached) and the time of the first response body byte.
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) (status int, backendAddr string, firstByte time.Time) {
-	res := s.forward(w, r, body, s.backend)
-	if !res.committed {
-		slog.Warn("backend failed", "backend", s.backend.Addr, "err", res.err)
-		writeError(w, http.StatusBadGateway, "backend unavailable")
-		return http.StatusBadGateway, s.backend.Addr, time.Time{}
+	all := s.pool.All()
+	if len(all) == 0 {
+		writeError(w, http.StatusServiceUnavailable, "no backends")
+		return http.StatusServiceUnavailable, "none", time.Time{}
 	}
-	return res.status, s.backend.Addr, res.firstByte
+	b := all[s.next.Add(1)%uint64(len(all))]
+	res := s.forward(w, r, body, b)
+	if !res.committed {
+		slog.Warn("backend failed", "backend", b.Addr, "err", res.err)
+		writeError(w, http.StatusBadGateway, "backend unavailable")
+		return http.StatusBadGateway, b.Addr, time.Time{}
+	}
+	return res.status, b.Addr, res.firstByte
 }
 
 // writeError writes an error in the OpenAI error shape, so OpenAI client
