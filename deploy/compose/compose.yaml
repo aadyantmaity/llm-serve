@@ -17,6 +17,9 @@ x-llama: &llama
   build:
     context: ../..
     dockerfile: docker/llama-server/Dockerfile
+    # The llama.cpp base image (make llama-base builds it locally).
+    args:
+      BASE_IMAGE: llm-serve/llama-cpp-base:${LLAMA_CPP_TAG:-b13235}
   environment:
     # Same values as one GKE pod: 1 thread, 1.25 CPUs. More threads than
     # CPUs makes the llama.cpp threads wait for each other

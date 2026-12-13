@@ -3,8 +3,9 @@
 #   make push deploy          (do not run `kubectl apply -k` on this directory)
 #
 # The image tag is the placeholder TAG. Kustomize has no variables, by design.
-# `make deploy` renders this overlay and replaces ":TAG" with the git commit
-# that `make push` built. Thus a deploy always names an exact image.
+# `make deploy` renders this overlay and replaces ":TAG" with the tag of each
+# image: the last git commit that changed the files of that image (the same
+# tags that `make push` uses). Thus a deploy always names an exact image.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

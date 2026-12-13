@@ -13,9 +13,17 @@ REGION          ?= us-west1
 ZONE            ?= us-west1-a
 CLUSTER         ?= llm-serve
 REGISTRY        ?= $(REGION)-docker.pkg.dev/$(PROJECT)/llm-serve
-# Image tag: the current git commit. `make push` and `make deploy` must use
-# the same value (same commit, or pass TAG=... to both).
-TAG             ?= $(shell git rev-parse --short HEAD)
+# Image tags. Each tag is the last git commit that changed the files of the
+# image. Thus an image gets a new tag only when its files change, and
+# `make push` can skip the images that are already in Artifact Registry.
+# The llama.cpp base image uses the pinned llama.cpp tag.
+tag_of          = $(shell git log -1 --format=%h -- $(1))
+LLAMA_CPP_TAG   ?= $(shell sed -n 's/^ARG LLAMA_CPP_TAG=//p' docker/llama-cpp-base/Dockerfile)
+ROUTER_TAG      ?= $(call tag_of,router docker/router)
+SCALER_TAG      ?= $(call tag_of,scaler docker/scaler)
+LLAMA_TAG       ?= $(call tag_of,docker/llama-server docker/llama-cpp-base scripts/download-model.sh)
+# FORCE=1: `make push` builds all four images, also the ones that exist.
+FORCE           ?= 0
 SYSTEM_MACHINE  ?= e2-standard-2
 LLAMA_MACHINE   ?= e2-standard-2
 LLAMA_MAX_NODES ?= 3
@@ -48,7 +56,7 @@ IMAGES       := llm-serve/router:dev llm-serve/scaler:dev llm-serve/llama-server
 COMPOSE      := docker compose -f deploy/compose/compose.yaml $(if $(filter 1,$(GRAFANA)),--profile grafana,)
 
 .DEFAULT_GOAL := help
-.PHONY: help test images compose-up compose-down k8s-validate \
+.PHONY: help test llama-base images compose-up compose-down k8s-validate \
         kind-up kind-load kind-deploy kind-down \
         up check-quota down registry push deploy \
         k6-gke
@@ -61,15 +69,21 @@ test: ## Run the Go vet and unit tests of the router and the scaler
 	cd router && go vet ./... && go test -race ./...
 	cd scaler && go vet ./... && go test -race ./...
 
-images: ## Build the three images for this machine's CPU (arm64 on a Mac)
+llama-base: ## Build the llama.cpp base image locally, only if it is missing
+	@docker image inspect llm-serve/llama-cpp-base:$(LLAMA_CPP_TAG) >/dev/null 2>&1 \
+	  && echo "llm-serve/llama-cpp-base:$(LLAMA_CPP_TAG) exists" \
+	  || docker build -f docker/llama-cpp-base/Dockerfile -t llm-serve/llama-cpp-base:$(LLAMA_CPP_TAG) .
+
+images: llama-base ## Build the images for this machine's CPU (arm64 on a Mac)
 	docker build -f docker/router/Dockerfile -t llm-serve/router:dev router
 	docker build -f docker/scaler/Dockerfile -t llm-serve/scaler:dev .
-	docker build -f docker/llama-server/Dockerfile -t llm-serve/llama-server:dev .
+	docker build -f docker/llama-server/Dockerfile \
+	  --build-arg BASE_IMAGE=llm-serve/llama-cpp-base:$(LLAMA_CPP_TAG) -t llm-serve/llama-server:dev .
 
 # ---- docker compose ------------------------------------------------------------
-compose-up: ## Start router + 2 llama-server + Prometheus (GRAFANA=1 adds Grafana)
+compose-up: llama-base ## Start router + 2 llama-server + Prometheus (GRAFANA=1 adds Grafana)
 	@# No --build: compose builds an image only when it is missing. Run `make images` to rebuild.
-	$(COMPOSE) up -d
+	LLAMA_CPP_TAG=$(LLAMA_CPP_TAG) $(COMPOSE) up -d
 	@echo "router: http://localhost:$${ROUTER_PORT:-8000}   prometheus: http://localhost:$${PROMETHEUS_PORT:-9090}$(if $(filter 1,$(GRAFANA)),   grafana: http://localhost:$${GRAFANA_PORT:-3000},)"
 
 compose-down: ## Stop and remove the compose stack
@@ -176,15 +190,26 @@ registry: ## Create the Artifact Registry repository (skips it if it exists)
 	  $(GCLOUD) artifacts repositories create llm-serve --location $(REGION) --repository-format docker; \
 	fi
 
-push: ## Build the amd64 images with Cloud Build and push them (TAG=git commit)
-	@[[ -z $$(git status --porcelain -- router scaler docker scripts) ]] \
-	  || echo "WARNING: uncommitted changes. The images will not match commit $(TAG)."
+push: ## Build the missing amd64 images with Cloud Build (FORCE=1: all)
+	@set -e; \
+	if [[ -n $$(git status --porcelain -- router scaler docker scripts) && "$(ALLOW_DIRTY)" != 1 ]]; then \
+	  echo "ERROR: uncommitted changes in the image files. The tags come from git commits,"; \
+	  echo "       so an existing tag would hide the change. Commit first, or set ALLOW_DIRTY=1 FORCE=1."; \
+	  exit 1; fi; \
+	need() { if [[ "$(FORCE)" == 1 ]] || ! $(GCLOUD) artifacts docker images describe "$(REGISTRY)/$$1:$$2" >/dev/null 2>&1; \
+	         then echo 1; else echo 0; fi; }; \
+	base=$$(need llama-cpp-base $(LLAMA_CPP_TAG)); llama=$$(need llama-server $(LLAMA_TAG)); \
+	router=$$(need router $(ROUTER_TAG)); scaler=$$(need scaler $(SCALER_TAG)); \
+	echo "build (1) or skip (0): llama-cpp-base:$(LLAMA_CPP_TAG)=$$base llama-server:$(LLAMA_TAG)=$$llama router:$(ROUTER_TAG)=$$router scaler:$(SCALER_TAG)=$$scaler"; \
+	if [[ $$base$$llama$$router$$scaler == 0000 ]]; then echo "All images exist. Nothing to build."; exit 0; fi; \
 	$(GCLOUD) builds submit --config deploy/cloudbuild.yaml \
-	  --substitutions _REGISTRY=$(REGISTRY),_TAG=$(TAG) \
+	  --substitutions _REGISTRY=$(REGISTRY),_BASE_TAG=$(LLAMA_CPP_TAG),_LLAMA_TAG=$(LLAMA_TAG),_ROUTER_TAG=$(ROUTER_TAG),_SCALER_TAG=$(SCALER_TAG),_BUILD_BASE=$$base,_BUILD_LLAMA=$$llama,_BUILD_ROUTER=$$router,_BUILD_SCALER=$$scaler \
 	  $(if $(BUILD_MACHINE),--machine-type $(BUILD_MACHINE),) .
 
-deploy: ## Deploy the gke overlay with the images of TAG
-	kubectl kustomize deploy/overlays/gke | sed 's#:TAG$$#:$(TAG)#' \
+deploy: ## Deploy the gke overlay with the image tags of the current files
+	kubectl kustomize deploy/overlays/gke \
+	  | sed -e 's#/router:TAG$$#/router:$(ROUTER_TAG)#' -e 's#/scaler:TAG$$#/scaler:$(SCALER_TAG)#' \
+	        -e 's#/llama-server:TAG$$#/llama-server:$(LLAMA_TAG)#' \
 	  | kubectl --context $(GKE_CONTEXT) apply -f -
 	kubectl --context $(GKE_CONTEXT) -n llm-serve rollout status deploy/router deploy/scaler --timeout 180s
 

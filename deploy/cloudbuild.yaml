@@ -1,46 +1,94 @@
-# Cloud Build: builds the three images on amd64 machines and pushes them to
+# Cloud Build: builds the images on amd64 machines and pushes them to
 # Artifact Registry. Run it through `make push`, not directly.
 #
 # Why Cloud Build and not a local `docker buildx --platform linux/amd64`:
 # the Mac is arm64. An amd64 compile of llama.cpp under QEMU emulation is
-# very slow and needs several GB of free disk. Cloud Build machines are
-# amd64, so the build is native there.
+# very slow and needs several GB of free disk.
+#
+# Four images. Each step builds and pushes its image only when its _BUILD_*
+# substitution is 1. `make push` sets them: 1 only for an image whose tag
+# is not in Artifact Registry yet (FORCE=1: all of them). Thus a push after a
+# router change builds only the router.
+#
+#   llama-cpp-base:<llama.cpp tag>   the llama.cpp compile (about 35 min)
+#   llama-server:<git hash>          FROM the base, adds the model (about 1 min)
+#   router:<git hash>, scaler:<git hash>
+#
+# The steps push the images themselves (not the `images:` field), because
+# the `images:` field fails for an image that a run does not build.
 #
 # Cost: the default machine (e2-standard-2) has a free tier of 2,500
-# build-minutes per month. The llama-server compile is the long step.
-# `make push BUILD_MACHINE=e2-highcpu-8` is faster but is not in the free tier.
+# build-minutes per month. `make push BUILD_MACHINE=e2-highcpu-8` is faster
+# but is not in the free tier.
 #
 # BuildKit is necessary: the Dockerfiles use --platform=$BUILDPLATFORM,
 # RUN --mount=type=cache and per-Dockerfile .dockerignore files.
 substitutions:
   _REGISTRY: us-west1-docker.pkg.dev/llm-serving-517618/llm-serve
-  _TAG: dev
+  _BASE_TAG: b13235
+  _LLAMA_TAG: dev
+  _ROUTER_TAG: dev
+  _SCALER_TAG: dev
+  _BUILD_BASE: "1"
+  _BUILD_LLAMA: "1"
+  _BUILD_ROUTER: "1"
+  _BUILD_SCALER: "1"
 
 steps:
-  # waitFor: ['-'] starts all three builds at the same time.
+  # waitFor: ['-'] starts the steps at the same time. Only llama-server
+  # waits, for its base image.
   - id: router
     name: gcr.io/cloud-builders/docker
     env: [DOCKER_BUILDKIT=1]
-    args: [build, -f, docker/router/Dockerfile, -t, "${_REGISTRY}/router:${_TAG}", router]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_BUILD_ROUTER}" != 1 ]; then echo "router:${_ROUTER_TAG} exists: skip"; exit 0; fi
+        docker build -f docker/router/Dockerfile -t ${_REGISTRY}/router:${_ROUTER_TAG} router
+        docker push ${_REGISTRY}/router:${_ROUTER_TAG}
     waitFor: ["-"]
 
   - id: scaler
     name: gcr.io/cloud-builders/docker
     env: [DOCKER_BUILDKIT=1]
-    args: [build, -f, docker/scaler/Dockerfile, -t, "${_REGISTRY}/scaler:${_TAG}", .]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_BUILD_SCALER}" != 1 ]; then echo "scaler:${_SCALER_TAG} exists: skip"; exit 0; fi
+        docker build -f docker/scaler/Dockerfile -t ${_REGISTRY}/scaler:${_SCALER_TAG} .
+        docker push ${_REGISTRY}/scaler:${_SCALER_TAG}
     waitFor: ["-"]
 
+  - id: llama-cpp-base
+    name: gcr.io/cloud-builders/docker
+    env: [DOCKER_BUILDKIT=1]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_BUILD_BASE}" != 1 ]; then echo "llama-cpp-base:${_BASE_TAG} exists: skip"; exit 0; fi
+        docker build -f docker/llama-cpp-base/Dockerfile --build-arg LLAMA_CPP_TAG=${_BASE_TAG} \
+          -t ${_REGISTRY}/llama-cpp-base:${_BASE_TAG} .
+        docker push ${_REGISTRY}/llama-cpp-base:${_BASE_TAG}
+    waitFor: ["-"]
+
+  # FROM the base in Artifact Registry. If the step before built the base,
+  # it is also in the local image store.
   - id: llama-server
     name: gcr.io/cloud-builders/docker
     env: [DOCKER_BUILDKIT=1]
-    args: [build, -f, docker/llama-server/Dockerfile, -t, "${_REGISTRY}/llama-server:${_TAG}", .]
-    waitFor: ["-"]
-
-# Cloud Build pushes these images after all steps succeed.
-images:
-  - "${_REGISTRY}/router:${_TAG}"
-  - "${_REGISTRY}/scaler:${_TAG}"
-  - "${_REGISTRY}/llama-server:${_TAG}"
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ "${_BUILD_LLAMA}" != 1 ]; then echo "llama-server:${_LLAMA_TAG} exists: skip"; exit 0; fi
+        docker build -f docker/llama-server/Dockerfile \
+          --build-arg BASE_IMAGE=${_REGISTRY}/llama-cpp-base:${_BASE_TAG} \
+          -t ${_REGISTRY}/llama-server:${_LLAMA_TAG} .
+        docker push ${_REGISTRY}/llama-server:${_LLAMA_TAG}
+    waitFor: [llama-cpp-base]
 
 # The llama.cpp compile can take more than the 10-minute default.
 timeout: 3600s

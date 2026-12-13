@@ -1,0 +1,3 @@
+# The base image clones llama.cpp from GitHub. It needs no file from the
+# build context, so send nothing (the context is the repo root).
+*

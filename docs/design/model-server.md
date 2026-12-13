@@ -24,7 +24,8 @@ scripts/download-model.sh          # -> models/model.gguf, sha256-verified, idem
 scripts/run-llama-local.sh         # -> http://127.0.0.1:8080
 
 # container (CPU only, model baked in)
-docker build -f docker/llama-server/Dockerfile -t llama-server:dev .
+docker build -f docker/llama-cpp-base/Dockerfile -t llm-serve/llama-cpp-base:b13235 .   # llama.cpp compile, one time
+docker build -f docker/llama-server/Dockerfile -t llama-server:dev .                    # FROM the base, adds the model
 docker run --rm -p 8080:8080 llama-server:dev
 ```
 
