@@ -1,0 +1,33 @@
+{
+ "suite": "router_overhead",
+ "date_utc": "2026-12-13T18:57:04+00:00",
+ "git_commit": "678357d",
+ "machine": {
+  "cpu": "Apple M4",
+  "cores_total": "10",
+  "cores_performance": "4",
+  "cores_efficiency": "6",
+  "memory_gb": 16.0,
+  "os": "Darwin 27.0.0 (27.0.1)"
+ },
+ "software": {
+  "llama_cpp_tag": "b13235",
+  "llama_cpp_commit": "6790357",
+  "model": "Qwen2.5-0.5B-Instruct Q4_K_M",
+  "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+  "k6": "k6 v2.4.0 (commit/devel, go1.27.4, darwin/arm64)",
+  "go": "go version go1.27.5 darwin/arm64"
+ },
+ "config": {
+  "RATES": "50 200 500",
+  "REPS": "3",
+  "DURATION_S": "30",
+  "FAKE_TTFT": "10ms",
+  "FAKE_TPS": "1000",
+  "MAX_TOKENS": "16",
+  "STREAM": "1",
+  "WORKLOAD": "short",
+  "ROUTER": "policy=least-outstanding max-inflight=100000 max-queue=100000",
+  "NOTE": "k6, router and fakebackend share one machine"
+ }
+}
