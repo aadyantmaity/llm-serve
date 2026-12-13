@@ -29,6 +29,7 @@ func newTestServer(t *testing.T, addrs ...string) *Server {
 		Metrics:        metrics.New(),
 		PrefixKeyBytes: 512,
 		RetryAfter:     time.Second,
+		MaxRetries:     2,
 	})
 }
 

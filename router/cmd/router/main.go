@@ -66,6 +66,7 @@ func run() error {
 		Metrics:        metrics.New(),
 		PrefixKeyBytes: cfg.PrefixHashKeyBytes,
 		RetryAfter:     cfg.RetryAfter,
+		MaxRetries:     cfg.MaxRetries,
 	}).Handler()
 
 	srv := &http.Server{

@@ -35,6 +35,8 @@ type Options struct {
 	PrefixKeyBytes int
 	// RetryAfter is sent with 429 responses (rounded up to whole seconds).
 	RetryAfter time.Duration
+	// MaxRetries is the number of extra attempts on other backends.
+	MaxRetries int
 }
 
 // Server is the router's HTTP handler.
@@ -131,53 +133,130 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	info := parseRequest(r, body, s.opts.PrefixKeyBytes)
-	status, backendAddr, firstByte := s.serve(w, r, body, info)
+	out := s.serve(w, r, body, info)
 
 	// Record the outcome. A client that hung up is counted as 499, like
 	// nginx does, so that client cancellations are not mistaken for
 	// router or backend errors.
 	if r.Context().Err() != nil {
-		status = 499
+		out.status = 499
 	}
 	stream := strconv.FormatBool(info.Stream)
 	pol := s.policy.Name()
-	s.metrics.Requests.WithLabelValues(strconv.Itoa(status), pol, backendAddr).Inc()
+	s.metrics.Requests.WithLabelValues(strconv.Itoa(out.status), pol, out.backend).Inc()
 	s.metrics.Duration.WithLabelValues(pol, stream).Observe(time.Since(start).Seconds())
-	if !firstByte.IsZero() {
-		s.metrics.TTFB.WithLabelValues(pol, stream).Observe(firstByte.Sub(start).Seconds())
+	if !out.firstByte.IsZero() {
+		s.metrics.TTFB.WithLabelValues(pol, stream).Observe(out.firstByte.Sub(start).Seconds())
+	}
+
+	if out.abort {
+		// The backend broke mid-response. Ending the handler normally
+		// would close a chunked response cleanly, and the client could
+		// take a truncated answer for a complete one. Aborting resets the
+		// connection, so the client sees an error. httputil.ReverseProxy
+		// does the same.
+		panic(http.ErrAbortHandler)
 	}
 }
 
-// serve sends the request to a backend and writes the response. It returns
-// the status sent to the client, the backend used ("none" if no backend
-// was reached) and the time of the first response body byte.
-func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info requestInfo) (status int, backendAddr string, firstByte time.Time) {
-	candidates := s.pool.Healthy()
-	if len(candidates) == 0 {
-		writeError(w, http.StatusServiceUnavailable, "no healthy backends")
-		return http.StatusServiceUnavailable, "none", time.Time{}
-	}
-	b, err := s.acquire(r.Context(), candidates, info.Key)
-	if errors.Is(err, backend.ErrQueueFull) {
-		s.metrics.Rejected.WithLabelValues("queue_full").Inc()
-		s.writeTooBusy(w)
-		return http.StatusTooManyRequests, "none", time.Time{}
-	}
-	if err != nil {
-		return 499, "none", time.Time{} // client went away while queued
-	}
-	defer b.Release()
-	res := s.forward(w, r, body, b)
-	if !res.committed {
-		slog.Warn("backend failed", "backend", b.Addr, "err", res.err)
-		var ue *errUpstream
-		if errors.As(res.err, &ue) && ue.reason == "connect" && r.Context().Err() == nil {
+// outcome is the result of serving one request.
+type outcome struct {
+	status    int       // status sent to the client
+	backend   string    // backend of the last attempt, or "none"
+	firstByte time.Time // first response body byte; zero if none
+	abort     bool      // the backend failed after the response started
+}
+
+// serve sends the request to a backend and writes the response, retrying
+// on another backend when that is safe. It returns the status sent to the
+// client, the backend of the last attempt and the time of the first
+// response body byte.
+//
+// Retry rules:
+//   - Retry only if the attempt failed before anything was written to the
+//     client: connection refused or reset, or a 502/503 from the backend.
+//     Once the status line is written the client has (part of) an answer,
+//     and a second attempt would send a second, different answer after
+//     it. So a stream that breaks midway is never retried; the client
+//     sees a truncated stream (no "data: [DONE]") and can decide.
+//   - Retrying is safe because a completion has no side effects: running
+//     the same prompt twice only costs compute. The only cost of a retry
+//     after an early failure is that the failed backend may have started
+//     prompt processing before the connection broke.
+//   - Each retry goes to a backend not yet tried for this request, so a
+//     dead backend is not hit twice. At most MaxRetries retries.
+//   - Never retry when the client is gone.
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info requestInfo) outcome {
+	ctx := r.Context()
+	var tried []*backend.Backend
+	var last *errUpstream
+	lastBackend := "none"
+
+	for attempt := 0; attempt <= s.opts.MaxRetries; attempt++ {
+		candidates := exclude(s.pool.Healthy(), tried)
+		if len(candidates) == 0 {
+			if len(tried) == 0 {
+				writeError(w, http.StatusServiceUnavailable, "no healthy backends")
+				return outcome{status: http.StatusServiceUnavailable, backend: "none"}
+			}
+			break // every healthy backend failed already
+		}
+		if last != nil {
+			s.metrics.Retries.WithLabelValues(last.reason).Inc()
+			slog.Info("retrying on another backend", "after", last.reason, "attempt", attempt+1)
+		}
+
+		b, err := s.acquire(ctx, candidates, info.Key)
+		if errors.Is(err, backend.ErrQueueFull) {
+			s.metrics.Rejected.WithLabelValues("queue_full").Inc()
+			s.writeTooBusy(w)
+			return outcome{status: http.StatusTooManyRequests, backend: "none"}
+		}
+		if err != nil {
+			return outcome{status: 499, backend: "none"} // client went away while queued
+		}
+		res := s.forward(w, r, body, b)
+		b.Release()
+
+		if res.committed {
+			out := outcome{status: res.status, backend: b.Addr, firstByte: res.firstByte}
+			if res.err != nil && ctx.Err() == nil {
+				slog.Warn("backend failed after the response started; not retrying", "backend", b.Addr, "err", res.err)
+				out.abort = true
+			}
+			return out
+		}
+		if ctx.Err() != nil {
+			return outcome{status: 499, backend: b.Addr}
+		}
+
+		slog.Warn("backend attempt failed", "backend", b.Addr, "err", res.err)
+		errors.As(res.err, &last)
+		if last.reason == "connect" {
+			// Passive ejection: stop routing to it until a probe passes.
 			s.pool.MarkFailed(b)
 		}
-		writeError(w, http.StatusBadGateway, "backend unavailable")
-		return http.StatusBadGateway, b.Addr, time.Time{}
+		tried = append(tried, b)
+		lastBackend = b.Addr
 	}
-	return res.status, b.Addr, res.firstByte
+
+	if last != nil && last.reason == "status_503" {
+		writeError(w, http.StatusServiceUnavailable, "backends unavailable")
+		return outcome{status: http.StatusServiceUnavailable, backend: lastBackend}
+	}
+	writeError(w, http.StatusBadGateway, "backends failed")
+	return outcome{status: http.StatusBadGateway, backend: lastBackend}
+}
+
+// exclude returns the backends in bs that are not in skip.
+func exclude(bs, skip []*backend.Backend) []*backend.Backend {
+	out := make([]*backend.Backend, 0, len(bs))
+	for _, b := range bs {
+		if !slices.Contains(skip, b) {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // acquire picks a backend with the routing policy and takes a slot on it,
