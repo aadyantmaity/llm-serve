@@ -1,0 +1,50 @@
+# RBAC for the scaler: least privilege.
+#
+# The scaler only needs to read and change the replica count of ONE
+# Deployment. So the Role:
+#   - is a namespaced Role, not a ClusterRole: it grants nothing outside
+#     the llm-serve namespace;
+#   - uses resourceNames to name the llama-server Deployment: the scaler
+#     cannot touch the router or its own Deployment;
+#   - grants "get"/"update" on the deployments/scale subresource, not
+#     "update" on deployments: the scaler can change spec.replicas and nothing
+#     else. Even a compromised scaler can't swap the image, add a container,
+#     or mount a secret;
+#   - grants "get" on the Deployment itself (read-only), which is useful to
+#     inspect it (e.g. kubectl auth can-i checks, future readiness reads).
+#     The scaler today only calls deployments/scale.
+# No list/watch, no pods, no secrets, no create/delete.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scaler
+  namespace: llm-serve
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: scaler
+  namespace: llm-serve
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames: ["llama-server"]
+    verbs: ["get", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["llama-server"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: scaler
+  namespace: llm-serve
+subjects:
+  - kind: ServiceAccount
+    name: scaler
+    namespace: llm-serve
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: scaler
