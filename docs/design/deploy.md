@@ -15,6 +15,8 @@ For the names, ports and environment variables, refer to [CONTRACT.md](../CONTRA
 | `.gcloudignore` | The list of files that `make push` uploads to Cloud Build |
 | `Makefile` | One entry point for all targets. Run `make help`. |
 | `scripts/kind-coldstart.sh`, `scripts/kind-load.sh` | The cold-start measurement and the load generator for kind |
+| `bench/gke/` | The GKE benchmark runners and `run_all.sh` (`make bench-gke`) |
+| `docker/llama-cpp-base/` | The llama.cpp compile, as a separate base image |
 | `deploy/k6/job.yaml` | The in-cluster k6 Job for GKE benchmarks (`make k6-gke`) |
 
 ## Docker compose
@@ -74,7 +76,7 @@ Two scalers can cancel the decisions of each other (refer to `scaler.md`).
 
 ## Pod sizing on e2-standard-2
 
-The free-trial account allows a maximum of 8 vCPUs at the same time (refer to "Free-trial limits"). Thus each llama node is an e2-standard-2.
+The project quotas limit the cluster to 4 nodes and to 8 E2 vCPUs (refer to "Account and project quotas"). Thus each llama node is an e2-standard-2 by default.
 
 An e2-standard-2 has 2 vCPUs and 8 GB. The 2 vCPUs are one physical core with 2 hyperthreads.
 
@@ -105,6 +107,23 @@ We selected one pod for each node, with 1.25 CPU and `LLAMA_ARG_THREADS=1`. The 
 One thread gives less throughput for each pod than 3 threads. The 4 slots still share each read of the weights (continuous batching). Thus the throughput for each CPU is approximately the same.
 
 The router, the scaler and Prometheus request little CPU (0.2, 0.05 and 0.1). The router has no CPU limit, because CFS throttling adds latency to each token.
+
+### c2d-standard-2 as the llama machine
+
+`make up LLAMA_MACHINE=c2d-standard-2` uses AMD EPYC (C2D) nodes for the llama pool. The default stays e2-standard-2, so that new results compare with the results in `results/gke/`.
+
+| Item | e2-standard-2 | c2d-standard-2 |
+|---|---|---|
+| vCPUs | 2 (1 physical core with 2 hyperthreads) | 2 (1 physical core with SMT) |
+| Memory | 8 GB | 8 GB |
+| Allocatable CPU | 1.930 (measured) | approximately 1.93 (the same GKE reservation for 2 vCPUs; not measured) |
+| llama-server pod | 1.25 CPU, 1 thread | 1.25 CPU, 1 thread: it fits in the same way |
+| Speed for each core | Intel Broadwell in our run | approximately 2 times faster (approximate; to verify) |
+| Price | approximately 0.067 USD/h | approximately 0.09 USD/h (approximate; to verify) |
+
+**Why 1 thread also on c2d.** The 2 vCPUs are the 2 SMT threads of one core. A second llama.cpp thread shares the execution units and the memory bandwidth of the same core, so it adds little to decode. Also, 2 threads need a CPU limit of 2, and only approximately 1.63 CPU is free on the node. A limit below the thread count causes CFS throttling. Thus the pod keeps 1 thread and 1.25 CPU.
+
+**Planned experiment: e2 against c2d.** Run `make bench-gke` two times: one time with the default, one time with `LLAMA_MACHINE=c2d-standard-2`. Compare the cold start, the batching throughput at saturation and the policy TTFT. Expected result: lower TTFT and higher throughput on c2d at a cost approximately 35% higher for each node. Not measured yet.
 
 ## Probes and termination
 
@@ -194,35 +213,51 @@ The taint keeps all other pods off the llama nodes. Thus the autoscaler can remo
 
 `make up` sets `--autoscaling-profile optimize-utilization`. With this profile, the cluster autoscaler removes empty nodes faster than with the default profile (10 minutes).
 
-### Free-trial limits and project quotas
+### Account and project quotas
 
-The billing account is a GCP free trial. We read the quotas of the project `llm-serving-517618` on 2026-12-13.
+The billing account was a free trial. It is now a paid account. The remaining free-trial credit is used first, then the card is charged. A budget alert is set. We read the quotas of the project `llm-serving-517618` on 2026-12-14.
 
-| Quota or limit | Value | Use at the maximum (1 system node + 3 llama nodes) | Effect on the design |
+| Quota or limit | Value | Use at the default maximum (1 system node + 3 e2 llama nodes) | Effect on the design |
 |---|---|---|---|
-| `E2_CPUS` (us-west1) | 8 | 8 vCPUs | 1 system node (2 vCPUs) and a maximum of 3 llama nodes (2 vCPUs each). |
-| `CPUS_ALL_REGIONS` | 12 | 8 vCPUs | No effect. `E2_CPUS` is the lower limit. |
+| `CPUS_ALL_REGIONS` | 12 | 8 vCPUs | The binding CPU limit for all families. 3 c2d-standard-4 llama nodes (14 vCPUs) do not fit. |
+| `CPUS` (us-west1) | 32 | 8 vCPUs | No effect. |
+| `E2_CPUS` (us-west1) | 8 | 8 vCPUs | 1 e2 system node and a maximum of 3 e2 llama nodes. |
+| `C2D_CPUS`, `N2_CPUS` (us-west1) | 32 each | 0 | Space for c2d or n2 llama nodes, inside the limit of 12. |
+| `C3_CPUS`, `N2D_CPUS` (us-west1) | 8 each | 0 | |
 | `SSD_TOTAL_GB` (us-west1) | 250 GB | 160 GB | Each node has a 40 GB pd-balanced boot disk. Refer to "Boot disks". |
-| `IN_USE_ADDRESSES` (us-west1) | 4 | 4 | Each node has one external IPv4 address. No address is free for a LoadBalancer. Refer to "Access and benchmarks". |
+| `IN_USE_ADDRESSES` (us-west1) | 4 | 4 | Each node has one external IPv4 address. This is the binding limit for the node count. Refer to "More than 4 nodes". |
 | `PREEMPTIBLE_CPUS` | 0 | 0 | Spot VMs possibly cannot start. `SPOT` is 0 by default, and `make up SPOT=1` prints a warning. |
-| Credits | 300 USD, expire on 2027-03-14 | | All costs below come from the credits. A budget alert at 50 USD each month shows the spend before the credits are used. |
-| GPUs | not available | | The GPU path (DESIGN.md, section 9) needs a paid account. |
 
 **The quota check.** `make up` runs `make check-quota` first. The target calculates the maximum use of the configuration and stops if one value is more than its quota:
 
 | Value | Calculation | Default | Make variable for the quota |
 |---|---|---|---|
-| vCPUs | system vCPUs + `LLAMA_MAX_NODES` × llama vCPUs | 2 + 3 × 2 = 8 | `VCPU_LIMIT` (8) |
+| vCPUs, all families | system vCPUs + `LLAMA_MAX_NODES` × llama vCPUs | 2 + 3 × 2 = 8 | `CPU_LIMIT_ALL` (12), `CPU_LIMIT_REGION` (32) |
+| vCPUs of the llama family | `LLAMA_MAX_NODES` × llama vCPUs, plus the system node if it is the same family | 8 (e2) | `CPU_LIMIT_e2` (8), `CPU_LIMIT_c2d` (32), `CPU_LIMIT_c3` (8), `CPU_LIMIT_n2` (32), `CPU_LIMIT_n2d` (8) |
 | SSD disk | (1 + `LLAMA_MAX_NODES`) × `DISK_GB` | 4 × 40 = 160 GB | `SSD_LIMIT_GB` (250) |
 | IP addresses | 1 + `LLAMA_MAX_NODES` | 4 | `IP_LIMIT` (4) |
 
-The 8-vCPU design uses the vCPU quota and the address quota completely. Thus the configuration cannot have one more node.
+The target reads the vCPU count from the machine name (`<family>-<type>-<vCPUs>`). It stops for a name that it cannot read (for example a custom type) and for a family with no known quota.
+
+| Test | Result |
+|---|---|
+| Default (e2-standard-2, 3 llama nodes) | passes: 8 of 12 vCPUs, 8 of 8 e2 vCPUs, 160 GB, 4 IP addresses |
+| `LLAMA_MAX_NODES=4` | refused: 10 e2 vCPUs (quota 8) and 5 IP addresses (quota 4) |
+| `LLAMA_MACHINE=c2d-standard-4` | refused: 14 vCPUs (quota `CPUS_ALL_REGIONS` 12) |
+| `LLAMA_MACHINE=c2d-standard-2` | passes: 8 of 12 vCPUs, 6 of 32 c2d vCPUs |
 
 **Boot disks.** The GKE default boot disk is 100 GB pd-balanced. pd-balanced counts as SSD quota. Thus 4 nodes with the default disk need 400 GB, and the creation of the fourth node fails. `make up` sets `--disk-type pd-balanced --disk-size 40` on both pools (`DISK_GB=40`). 4 × 40 GB = 160 GB. 40 GB holds the node image, the llama-server image (approximately 1.2 GB unpacked) and the logs.
 
 **Node upgrades.** By default, GKE adds one extra node (a surge node) during a node upgrade. With 3 llama nodes, that node is a fifth node. It needs 2 more vCPUs, 40 GB more disk and a fifth IP address, and the upgrade fails on the quotas. Thus `make up` sets `--max-surge-upgrade 0 --max-unavailable-upgrade 1` on both pools. An upgrade then stops one node before it creates the new node.
 
 The scaler `MAX_REPLICAS` (3) must be equal to `LLAMA_MAX_NODES` (3). With more replicas than nodes, the extra pods stay Pending.
+
+**More than 4 nodes.** Each public GKE node uses one external IPv4 address, and the quota is 4. To have more nodes, use private nodes (`--enable-private-nodes`). Private nodes have no external address. Then:
+
+- Private Google Access lets the nodes pull from Artifact Registry. All our images are in Artifact Registry, except Prometheus (Docker Hub) and k6 (Docker Hub). Copy these two images to Artifact Registry.
+- Cloud NAT gives the nodes access to the internet, if a pod needs it. Cloud NAT costs money (approximately 0.045 USD/h for each gateway and a fee for each GB). Ask before you create it.
+
+We did not do this. The current design stays inside 4 nodes.
 
 ### Access and benchmarks
 
@@ -257,21 +292,26 @@ We ran the Job on GKE on 2026-12-13 for all benchmarks in `results/gke/`. Refer 
 
 These are approximate us-west1 list prices. Verify them on the GCP pricing pages before you run `make up`.
 
+The account is paid. The remaining free-trial credit is used first, then the card is charged. A budget alert is set.
+
 | Item | On-demand | Spot |
 |---|---|---|
 | GKE cluster fee (zonal Standard) | 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster for each billing account. | same |
 | system node, e2-standard-2 | 0.067 USD/h | not used |
-| `llama` node, e2-standard-2 | 0.067 USD/h | approximately 0.02 USD/h (the price changes) |
+| `llama` node, e2-standard-2 (default) | 0.067 USD/h | approximately 0.02 USD/h (the price changes) |
+| `llama` node, c2d-standard-2 | approximately 0.09 USD/h (to verify) | not verified |
 | 40 GB pd-balanced disk, for each node | 0.006 USD/h | same |
 | External IPv4 address, for each node | 0.005 USD/h | same |
 
-| State | On-demand | Spot llama pool |
+| State | e2 llama pool | c2d llama pool |
 |---|---|---|
 | Idle: 0 llama nodes | approximately **0.07 USD/h** (1.70 USD/day) | same |
-| 1 llama node | approximately 0.14 USD/h | approximately 0.09 USD/h |
-| 3 llama nodes (the maximum) | approximately **0.27 USD/h** | approximately 0.13 USD/h |
+| 1 llama node | approximately 0.14 USD/h | approximately 0.16 USD/h |
+| 3 llama nodes (the maximum) | approximately **0.27 USD/h** | approximately 0.34 USD/h |
 
 These totals are the VM prices. Add approximately 0.01 USD/h for each node for its disk and its IP address. Add 0.10 USD/h if the GKE free tier credit is not available. Artifact Registry storage (about 0.6 GB of images) costs a few cents each month.
+
+Our full GKE run on 2026-12-13 (3 h 48 min) cost approximately 0.91 USD, or 1.29 USD with the cluster fee. Refer to [results/gke/README.md](../../results/gke/README.md).
 
 **Run `make down` at the end of every session.** The idle cluster still costs approximately 1.70 USD each day.
 
@@ -306,7 +346,37 @@ For benchmarks that measure latency, use on-demand VMs. A preemption during a be
 
 We ran `make push` on 2026-12-13. The build took 35.6 min on the default machine: llama-server 34.7 min, scaler 7.1 min and router 3.0 min, at the same time. BuildKit worked with `gcr.io/cloud-builders/docker`.
 
-The image tag is the short git commit (`TAG`). Run `make push` and `make deploy` at the same commit, or give the same `TAG=...` to both.
+Each image tag is the last git commit that changed the files of the image. `make push` and `make deploy` calculate the same tags. Refer to "Faster runs".
+
+## Faster runs
+
+The first GKE run took 35.6 min of Cloud Build and 3 h 48 min of cluster time. These changes make the next runs shorter:
+
+| Change | How to use it | Expected effect |
+|---|---|---|
+| **Skip unchanged images.** The llama.cpp compile is in its own image, `llama-cpp-base:<llama.cpp tag>`. The llama-server image starts FROM it and adds the model. Each image tag is the last git commit that changed its files. `make push` asks Artifact Registry and builds only the missing images. | `make push`. `FORCE=1` builds all four images. `make push` refuses uncommitted image files, because the tag would not change (`ALLOW_DIRTY=1` to override). | No build when nothing changed. A router or scaler change: approximately 3 to 7 min. A model or llama-server setting change: approximately 1 min. A new llama.cpp tag: approximately 35 min, as before. |
+| **GKE image streaming.** `make up` sets `--enable-image-streaming` on both pools. A node starts the container before the full image is on the node. It is free with Artifact Registry. | Automatic. | The measured image pull was approximately 28 s of the 85 s cold start. llama-server reads the full model (491 MB) at startup, so part of this time moves into the model load. Expected: a cold start that is some seconds shorter. **Not measured yet.** |
+| **No pod restarts between policy cells.** Each cell uses a new `RUN_ID`. The first line of each session prompt contains it, so no prompt can match a cached prefix of an earlier cell. | Default (`COLD_CACHE=0`). `COLD_CACHE=1` restarts the 3 pods for each cell. | Approximately 40 s less for each cell. The tradeoff: the slots, the prompt cache and the process are warm, not empty. The KV cache of an earlier cell cannot help, but the page cache and the allocator are already warm. |
+| **One unattended run.** `make bench-gke` asks y/N one time (with the cost), then runs `make push`, `make up`, `make deploy`, the suites, `meta.json` and the plots. A trap always runs `make down`, also after a failure or Ctrl-C. It prints the cluster time and the estimated cost. | `make bench-gke`. `SUITES="autoscale coldstart policies failure batching"` selects the suites. | The "Middle" plan: approximately 40 min of benchmarks and approximately 75 min of cluster time (approximately 0.50 USD). |
+
+The Middle-plan defaults of `make bench-gke`:
+
+| Suite | Default |
+|---|---|
+| autoscale | From 0 replicas and 0 llama nodes, ramp to 1 req/s for 240 s, 120 s after the load. The first pod also gives the from-zero cold start (`coldstart.csv`, kind `autoscale_first`). |
+| coldstart | 1 warm-node run |
+| policies | 3 policies × 2 rates (2 and 3 sessions/min) × 2 repetitions, 60 s each, `COLD_CACHE=0` |
+| failure | 1 forced kill of 1 of 3 pods at 0.25 req/s |
+| batching | `--parallel` 1, 4 and 8 at 0.1 and 0.4 req/s, 1 repetition, k6 to the pod directly |
+
+With 60 s cells and 1 or 2 repetitions, the results have fewer requests and no good measure of the spread. Use them for a quick comparison, not as final numbers.
+
+Two more options that we did not do:
+
+| Option | Effect | Why not now |
+|---|---|---|
+| A larger Cloud Build machine (`make push BUILD_MACHINE=e2-highcpu-8`) | The llama.cpp compile in approximately 10 min, not 35 min | It is not in the free tier: approximately 0.15 USD for each full build. With the base image, the compile is rare. |
+| Compute-optimized llama nodes (for example c2d-standard-2) | Faster cores: shorter prefill, a shorter TTFT and a higher throughput | When we planned it, it needed a paid account. The account is now paid (the upgrade keeps the remaining credit). `LLAMA_MACHINE=c2d-standard-2` is now possible. Refer to "c2d-standard-2 as the llama machine". |
 
 ## kind validation
 
