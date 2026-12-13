@@ -20,8 +20,12 @@ SYSTEM_MACHINE  ?= e2-standard-2
 LLAMA_MACHINE   ?= e2-standard-2
 LLAMA_MAX_NODES ?= 3
 DISK_GB         ?= 30
+# The free-trial billing account allows 8 vCPUs at the same time.
+# `make up` refuses a configuration above this limit (target check-vcpu).
+VCPU_LIMIT      ?= 8
 # SPOT=1: the llama pool uses Spot VMs (about 70% cheaper, but Google can
-# stop a node with 30 s notice). See docs/design/deploy.md.
+# stop a node with 30 s notice). Spot on a free-trial account is not
+# verified. See docs/design/deploy.md.
 SPOT            ?= 0
 # Empty: the Cloud Build default machine (free tier). Example: e2-highcpu-8.
 BUILD_MACHINE   ?=
@@ -39,7 +43,7 @@ COMPOSE      := docker compose -f deploy/compose/compose.yaml $(if $(filter 1,$(
 .DEFAULT_GOAL := help
 .PHONY: help test images compose-up compose-down k8s-validate \
         kind-up kind-load kind-deploy kind-down \
-        up down registry push deploy
+        up check-vcpu down registry push deploy
 
 help: ## Show the targets
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -91,29 +95,48 @@ kind-down: ## Delete the kind cluster
 	kind delete cluster --name $(KIND_CLUSTER)
 
 # ---- GKE (costs money) -----------------------------------------------------------
-up: ## Create the GKE cluster (asks for confirmation; prints the cost)
+# vCPUs of a machine type: the number at the end (e2-standard-2 -> 2);
+# e2-micro, e2-small and e2-medium have 2 vCPUs.
+vcpus = $(if $(filter e2-micro e2-small e2-medium,$(1)),2,$(lastword $(subst -, ,$(1))))
+
+check-vcpu: ## Refuse a cluster that can use more vCPUs than VCPU_LIMIT
+	@sys=$(call vcpus,$(SYSTEM_MACHINE)); llama=$(call vcpus,$(LLAMA_MACHINE)); \
+	if ! [[ $$sys =~ ^[0-9]+$$ && $$llama =~ ^[0-9]+$$ ]]; then \
+	  echo "ERROR: cannot get the vCPU count of $(SYSTEM_MACHINE) or $(LLAMA_MACHINE)."; exit 1; fi; \
+	total=$$(( sys + llama * $(LLAMA_MAX_NODES) )); \
+	if (( total > $(VCPU_LIMIT) )); then \
+	  echo "ERROR: this configuration can use $$total vCPUs: 1 x $(SYSTEM_MACHINE) ($$sys)"; \
+	  echo "       + $(LLAMA_MAX_NODES) x $(LLAMA_MACHINE) ($$llama each). The limit is $(VCPU_LIMIT) (free trial)."; \
+	  echo "       Decrease LLAMA_MAX_NODES or use a smaller LLAMA_MACHINE. Nothing was created."; \
+	  exit 1; fi; \
+	echo "vCPU check: maximum $$total of $(VCPU_LIMIT) vCPUs."
+
+up: check-vcpu ## Create the GKE cluster (asks for confirmation; prints the cost)
 	@echo "This creates in project $(PROJECT), zone $(ZONE):"
 	@echo "  1. GKE Standard zonal cluster '$(CLUSTER)'."
 	@echo "     Fee: 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster."
-	@echo "  2. Node pool 'system': 1 x $(SYSTEM_MACHINE), always on.      About 0.07 USD/h."
+	@echo "  2. Node pool 'system': 1 x $(SYSTEM_MACHINE), always on.  About 0.07 USD/h."
 	@echo "     It runs the GKE system pods, the router, the scaler and Prometheus."
-	@echo "  3. Node pool 'llama': $(LLAMA_MACHINE), autoscaled 0..$(LLAMA_MAX_NODES)$(if $(SPOT_FLAG), (Spot),)."
-	@echo "     About $(if $(SPOT_FLAG),0.05,0.14) USD/h for each node. It has 0 nodes when no llama-server pod runs."
-	@echo "  Each node also has a $(DISK_GB) GB pd-balanced disk and an external IPv4 address (about 0.01 USD/h together)."
-	@echo "  Total: about 0.08 USD/h when idle, about $(if $(SPOT_FLAG),0.30,0.65) USD/h at $(LLAMA_MAX_NODES) llama nodes."
-	@echo "  The prices are approximate us-west1 list prices. Run 'make down' at the end of the session."
+	@echo "  3. Node pool 'llama': $(LLAMA_MACHINE), autoscaled 0..$(LLAMA_MAX_NODES)$(if $(SPOT_FLAG), (Spot; not verified on a free trial),)."
+	@echo "     About $(if $(SPOT_FLAG),0.02,0.07) USD/h for each node. It has 0 nodes when no llama-server pod runs."
+	@echo "  Total: about 0.07 USD/h when idle, about $(if $(SPOT_FLAG),0.13,0.27) USD/h at $(LLAMA_MAX_NODES) llama nodes."
+	@echo "  Add about 0.01 USD/h for each node for its $(DISK_GB) GB disk and its external IPv4 address."
+	@echo "  The prices are approximate us-west1 list prices. Verify them before you continue."
+	@echo "  The free-trial credits (300 USD) expire on 2027-03-14. Run 'make down' at the end of every session."
 	@read -r -p "Create these resources? [y/N] " a; [[ $$a == [yY] ]] || { echo "Stopped. Nothing was created."; exit 1; }
 	$(GCLOUD) container clusters create $(CLUSTER) --zone $(ZONE) \
 	  --release-channel regular \
 	  --machine-type $(SYSTEM_MACHINE) --num-nodes 1 \
 	  --disk-type pd-balanced --disk-size $(DISK_GB) \
 	  --logging SYSTEM --monitoring SYSTEM \
-	  --autoscaling-profile optimize-utilization
+	  --autoscaling-profile optimize-utilization \
+	  --max-surge-upgrade 0 --max-unavailable-upgrade 1
 	$(GCLOUD) container node-pools create llama --cluster $(CLUSTER) --zone $(ZONE) \
 	  --machine-type $(LLAMA_MACHINE) $(SPOT_FLAG) \
 	  --num-nodes 0 --enable-autoscaling --min-nodes 0 --max-nodes $(LLAMA_MAX_NODES) \
 	  --node-taints workload=llama:NoSchedule \
-	  --disk-type pd-balanced --disk-size $(DISK_GB)
+	  --disk-type pd-balanced --disk-size $(DISK_GB) \
+	  --max-surge-upgrade 0 --max-unavailable-upgrade 1
 	@# Writes the credentials to ~/.kube/config, never into this repository.
 	$(GCLOUD) container clusters get-credentials $(CLUSTER) --zone $(ZONE)
 
