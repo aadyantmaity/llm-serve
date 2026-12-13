@@ -197,7 +197,247 @@ When the client disconnects, the router cancels the backend request. The model s
 
 ## 5. Decisions
 
-This section is not written yet.
+Each decision has four parts: **Decision**, **Why**, **Alternatives considered** and **Tradeoff**.
+
+| # | Decision | Area |
+|---|---|---|
+| 5.1 | Go for the router and the scaler | Languages |
+| 5.2 | A custom router, not Envoy, nginx or Istio | Router |
+| 5.3 | Three routing policies, with bounded-load consistent hashing | Router |
+| 5.4 | A bounded queue for each backend, and 429 | Router |
+| 5.5 | Overflow to other backends before 429 | Router |
+| 5.6 | Retry only before the first byte | Router |
+| 5.7 | Active and passive health checks | Router |
+| 5.8 | DNS discovery of a headless Service | Router |
+| 5.9 | Scaling on queue depth, not CPU | Scaler |
+| 5.10 | Scale to zero and the cold-start hold | Scaler and router |
+| 5.11 | Hysteresis | Scaler |
+| 5.12 | Fail-safe polling | Scaler |
+| 5.13 | The scale subresource and least-privilege RBAC | Scaler |
+| 5.14 | The model is in the image | Model server |
+| 5.15 | Build llama.cpp from source | Model server |
+| 5.16 | One model server on each e2-standard-4, threads equal to the CPU limit | Model server |
+| 5.17 | `--parallel 4` and continuous batching | Model server |
+| 5.18 | Two node pools, and Spot as an option | Infrastructure |
+| 5.19 | Cloud Build for the amd64 images | Infrastructure |
+| 5.20 | Metrics: TTFT and LLM-sized buckets | Observability |
+| 5.21 | Benchmark method | Measurement |
+
+### 5.1 Go for the router and the scaler
+
+**Decision.** We wrote the router and the scaler in Go.
+
+**Why.**
+
+- `net/http` and `http.ResponseController` give streaming with an explicit flush. The router needs this for SSE.
+- One goroutine for each request is a simple model for long streams. A stream can take more than one minute.
+- `client-go` is the standard Kubernetes client. It has `GetScale` and `UpdateScale` for the scale subresource.
+- `CGO_ENABLED=0` gives a static binary. It runs on `distroless/static` as a non-root user.
+- Go cross-compiles for amd64 and arm64 without QEMU. Thus a multi-arch image builds quickly on a Mac.
+- `go test -race` finds data races. The limiter and the pool have concurrent code, and the tests use the race detector.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| Rust (tokio, hyper) | No garbage collector and lower tail latency. But the code takes longer to write. The router adds milliseconds, and inference takes seconds. |
+| Python (FastAPI, aiohttp) | Fast to write. But the per-token overhead is higher, and the image is larger. A Python scaler also needs a Kubernetes client library. |
+| Logic inside llama-server (C++) | No extra hop. But each model server sees only its own queue. Global routing and scaling need a component that sees all servers. |
+
+**Tradeoff.** Go has a garbage collector. Its pauses are short compared to a token time (approximately 15 ms or more on a CPU). We also write more code than an Envoy configuration needs (section 5.2).
+
+### 5.2 A custom router, not Envoy, nginx or Istio
+
+**Decision.** We wrote a small router in Go. It has approximately 80 lines for the forward loop. Details: [router.md, section 10](docs/design/router.md#10-alternatives).
+
+**Why.** The system needs four functions that the standard proxies do not have in a simple form:
+
+1. **A cold-start hold.** At 0 replicas, the router must keep requests until a backend is ready. Envoy fails a request immediately when a cluster has no healthy host.
+2. **An exact load signal.** The scaler needs `queued`, `inflight` and `waiting_for_backend` in one small JSON document. With Envoy, the scaler must scrape and combine many statistics.
+3. **A routing key from the JSON body.** The `prefix-hash` key is the messages up to the first user message. Envoy hashes headers, cookies or the source IP. A key from the body needs a Lua or Wasm filter.
+4. **Per-backend bounded FIFO queues with 429.** nginx has queues for upstreams only in nginx Plus.
+
+The project is also a learning project. Each function is a small amount of code that we can test and explain.
+
+**Alternatives considered.**
+
+| Option | What it has | What it does not have |
+|---|---|---|
+| Envoy | Least-request, ring-hash and Maglev, `hash_balance_factor` (bounded loads), retries before the response, outlier detection, `STRICT_DNS` | A hold at zero endpoints, a load signal that includes held requests, a hash key from the body without a filter |
+| nginx (free version) | `proxy_buffering off` for SSE, `hash $key consistent`, `proxy_next_upstream` | Active health checks, bounded upstream queues, periodic DNS resolution, bounded-load hashing |
+| Istio (Envoy sidecars) | The same balancing as Envoy, mTLS, traffic policy | The same gaps as Envoy. Also a control plane and one sidecar for each pod. This is too much for one service. |
+| Gateway API Inference Extension, KServe, vLLM router | KV-cache-aware and queue-aware scheduling on Envoy | They need an Envoy gateway and CRDs. They also hide the decisions that this project wants to make and measure. |
+| `httputil.ReverseProxy` | Correct SSE flushing | The slot must stay until the last body byte, and each attempt needs a new backend. This logic goes into a transport, a body wrapper and `ModifyResponse`. |
+
+**Tradeoff.** We own the code. That includes its bugs and its security. The router has no TLS, no HTTP/2 to the backends and no authentication. For production, I recommend Envoy with the Gateway API Inference Extension, or Envoy with an external processing filter.
+
+### 5.3 Three routing policies, with bounded-load consistent hashing
+
+**Decision.** The router has three policies. `ROUTING_POLICY` selects one. The default is `least-outstanding`. Details: [router.md, section 3](docs/design/router.md#3-routing-policies).
+
+| Policy | Rule | Good when | Bad when |
+|---|---|---|---|
+| `round-robin` | The next backend in sequence | All requests have the same cost. It is the baseline. | Request costs are different. One request can generate 5 tokens and the next 500. |
+| `least-outstanding` (default) | The backend with the lowest load. Equal loads start the scan at a rotating index. | The request cost is not known. This is the usual case for LLMs. | Requests share prefixes. The next turn of a chat can go to a different pod, which must compute the prompt again. |
+| `prefix-hash` | Consistent hashing with bounded loads on a routing key | Requests share prefixes: multi-turn chat, agents, long per-user context | Requests share no key. Then the balance is a little worse than `least-outstanding`. |
+
+**Why `prefix-hash` exists.** A model server keeps the KV cache of the last prompt in each slot. For the next request in that slot, it computes only the tokens after the longest common prefix. If all turns of a chat go to the same pod, the pod does not compute the earlier turns again. This decreases TTFT.
+
+**The routing key.** The router uses the first item from this list that is available:
+
+1. The `X-Session-ID` header.
+2. The OpenAI `user` field.
+3. For chat: the messages up to and including the first user message, cut to 512 bytes. Later turns contain these messages again, so the key does not change.
+4. For completions: the first 512 bytes of the prompt.
+5. No key: the router uses `least-outstanding`. A hash of an empty key sends all these requests to one pod.
+
+**Consistent hashing.** Each backend has 100 points on a ring of 64-bit hashes. The router hashes the key to a point. The first backend in the clockwise direction is the "home" of the key.
+
+- When a backend joins or leaves, only approximately 1/n of the keys move. With `hash(key) % n`, almost all keys move, and the warm caches become useless.
+- 100 points for each backend keep the share of each backend within approximately ±10%.
+- The hash is SHA-256 (first 8 bytes). It is the same in all router replicas and after each restart. `hash/maphash` uses a random seed for each process, so it is not possible.
+
+**Bounded loads, in plain words.** This method is from Mirrokni, Thorup and Zadimoghaddam ("Consistent Hashing with Bounded Loads", Google, 2016). Plain consistent hashing sends a hot key to one pod at all loads. With bounded loads, each backend has a capacity:
+
+```
+capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 1.25
+```
+
+- If the home backend is at capacity, the router goes clockwise to the next backend that has space.
+- No backend gets more than 25% above the average load.
+- A key leaves its home only while the home has too much load. It then goes to a stable second backend, which soon has a warm cache too.
+- The value c sets the balance between load and cache hits. With c = 1, the policy is least-loaded. With a very large c, the policy is plain consistent hashing.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| Power of two choices | Good balance with little state. But it gives no cache locality. |
+| Plain consistent hashing (Envoy ring-hash, nginx `hash consistent`) | A hot session or a shared system prompt overloads one pod. |
+| Rendezvous hashing | The same locality and remapping properties. But a pick costs O(n), and it has no standard bounded-load form. |
+| KV-aware routing that reads the slot state of each model server | The best cache hit rate. But it needs a new protocol with the model server. Section 9 gives this as a next step. |
+
+**Tradeoff.** `prefix-hash` depends on a good key. A completion prompt shorter than 512 bytes gets a new key when it becomes longer. Thus clients must send `X-Session-ID` for stickiness. The load in the capacity formula is the view of one router replica only.
+
+### 5.4 A bounded queue for each backend, and 429
+
+**Decision.** Each backend has `MAX_INFLIGHT_PER_BACKEND` slots (4) and a FIFO queue of `MAX_QUEUE_PER_BACKEND` entries (16). When all queues are full, the client gets 429 with `Retry-After: 1`. Details: [router.md, section 4](docs/design/router.md#4-queueing-model).
+
+**Why.**
+
+- **llama-server never rejects a request.** It has `--parallel` slots and an internal queue with no limit. We sent 6 concurrent requests with 4 slots. Its `/metrics` showed 4 processing and 2 deferred.
+- If the router sent all requests to llama-server, it could not count the waiting requests. The scaler needs that number.
+- It also could not move a waiting request to a different backend, or refuse a request early.
+- **A queue with no limit does not increase throughput.** The hardware sets the maximum throughput. Above it, a queue only makes each request wait longer. Then clients stop at their timeout, and the work for those requests is lost.
+- A bounded queue keeps the latency of accepted requests in a known range. With 4 slots and 16 queue entries, a request waits for approximately 4 generation times at most.
+- A fast 429 tells the client to send fewer requests. At the same time, the queue depth tells the scaler to add replicas.
+
+**How the queue works.** Each waiting request has its own channel in a `container/list`. `Release` gives the slot directly to the oldest request. A new request takes a free slot only when no request waits, so it cannot pass the queue. If a client disconnects at the same time as `Release` gives it a slot, the request gives the slot to the next request. A stress test with `-race` examines this case.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| No queue in the router (send all to llama-server) | Waiting requests are not visible. They cannot move, and nothing refuses them. |
+| A queue with no limit | Latency increases with no limit during overload. Clients time out, and the work is lost. |
+| One global queue with late binding (a request gets the first free slot on any backend) | Better tail latency, because no request waits behind a slow backend. But `prefix-hash` must send a request to one backend. It is a good next step for `least-outstanding`. |
+| A channel semaphore or `sync.Cond` | The wake-up order is not defined. One request can wait much longer than the others. |
+
+**Tradeoff.** The router binds a request to a backend when the request enters the queue. A queued request can wait behind long generations on its backend while a different backend becomes free. `least-outstanding` decreases this risk, because it selects the backend with the shortest queue. Also, 429 moves work to the client: the client must retry.
+
+### 5.5 Overflow to other backends before 429
+
+**Decision.** If the queue of the selected backend is full, the router tries the other healthy backends, the least loaded first. The client gets 429 only when all queues are full.
+
+**Why.** `round-robin` and `prefix-hash` do not always select the least loaded backend. Without overflow, a request can get 429 while a different backend has space. With overflow, 429 always means "the system is full", never "one backend is full".
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| 429 when the selected queue is full | False rejections at medium load, mostly with `round-robin` and `prefix-hash` |
+| Wait for the selected backend with no queue limit | This is an unbounded queue again (section 5.4). |
+
+**Tradeoff.** An overflowed `prefix-hash` request goes to a backend that does not have its prefix. That request gets no cache hit. Bounded loads usually move the key before its home queue is full, so overflow is rare.
+
+### 5.6 Retry only before the first byte
+
+**Decision.** The router retries an attempt on a different backend only when all of these conditions are true. Details: [router.md, section 5](docs/design/router.md#5-retries).
+
+1. The attempt failed before the client got a byte. These failures are: connection refused, connection reset, connect timeout (2 s), and 502 or 503 from the backend.
+2. The client is connected.
+3. A healthy backend is available that this request did not try.
+4. The router made fewer than `MAX_RETRIES` (2) retries.
+
+**Why.**
+
+- **A retry is safe.** A completion has no side effects. If the router runs a prompt two times, the only cost is compute. Thus the router does not need idempotency keys.
+- **A retry after the first byte is not safe.** The client already has part of one answer. Sampling is random, so a second attempt makes a different answer. The client then gets the start of one answer and a second answer after it.
+- If a stream fails after the first byte, the router aborts the client connection with `panic(http.ErrAbortHandler)`. A normal end of the response ends the chunked encoding correctly. Then a client can think that a partial answer is complete.
+- The router does not retry 4xx or 500. These errors come from the request, or from a bug that occurs again.
+- llama-server returns 503 while it loads the model. A retry moves the request to a ready backend.
+
+**A non-streamed request.** For a non-streamed request, llama-server sends the headers only after the full generation. Thus a model server failure during generation occurs "before the first byte". The router retries the full request on a different backend. The client gets one complete answer, but the compute of the first attempt is lost.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| Resume a broken stream on a different backend | The router must send the prompt plus the tokens already sent, and skip them in the new output. This needs deterministic sampling and a token-level protocol. |
+| Hedged requests (send to two backends, use the first answer) | It doubles the compute. On a CPU, compute is the limit. |
+| No retries in the router (the client retries) | A scale-down or a pod failure then shows errors that the router can hide easily. |
+
+**Tradeoff.** A stream that fails after the first byte reaches the client as an error. The client must retry it. In the kind test, we deleted one of 3 pods under load. 3 of 406 streams stopped before `[DONE]`. The other 403 returned 200.
+
+### 5.7 Active and passive health checks
+
+**Decision.** The router uses two health checks. Kubernetes uses a third. Details: [router.md, section 6](docs/design/router.md#6-discovery-and-health).
+
+| Check | Who | Rule |
+|---|---|---|
+| Active | Router | One goroutine for each backend sends `GET /health` each 1 s (timeout 1 s). 2 failures in sequence remove the backend. 1 success adds it again. A new backend is unhealthy until its first 200. |
+| Passive | Router | A connection error on a real request removes the backend immediately. The next good probe adds it again. |
+| Readiness | Kubelet | `GET /health` each 2 s, 2 failures. Only ready pods are in the DNS records of the headless Service. |
+
+**Why.**
+
+- The active check finds a model server that loads the model (503) or does not answer, also when it gets no traffic.
+- The passive check is fast. In the kind test, the router removed a deleted pod in the same second.
+- The router needs 2 failed probes, not 1. A busy CPU can answer a probe late. One slow probe must not remove capacity when the load is high.
+- The router does not remove a backend on a 503 response. The request moves to a different backend, and the active check decides the health.
+- When the health changes, the pool closes a channel and makes a new one. This wakes all requests in the cold-start hold at the same time. A channel works in a `select` with the request context. `sync.Cond` does not.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| Kubernetes readiness only | Slower: readiness (2 s × 2) plus the DNS refresh (2 s). It also does not see a connection error immediately. |
+| Passive checks only | A backend with no traffic is never checked. A loading backend gets real requests and returns 503. |
+| Outlier detection on error rates (Envoy) | Better for partial failures, but more code and more settings. |
+
+**Tradeoff.** Each backend gets one probe each second from each router replica. This is a very small cost. A probe timeout of 1 s can remove a backend that is very busy but correct.
+
+### 5.8 DNS discovery of a headless Service
+
+**Decision.** The router resolves `llama-server-headless` each 2 s. The Service has `clusterIP: None`, so DNS gives one A record for each ready pod.
+
+**Why.**
+
+- The router needs the list of pods. Per-pod queues, per-pod health and hashing to one pod are not possible behind one Service IP.
+- DNS needs no RBAC and no `client-go` dependency in the router.
+- The readiness probe already decides which pods are in the records.
+- 2 s is short compared to a cold start.
+- "No such host" means zero ready pods. Then the list becomes empty. For all other DNS errors, the router keeps the last list, because a DNS error gives no information about the pods.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| A `client-go` watch on EndpointSlices | Faster updates and more data, for example terminating pods. But it needs RBAC, a large dependency and more code. |
+| A normal ClusterIP Service | kube-proxy selects the pod. The router cannot count slots or queues for each pod. |
+| A static `BACKENDS` list | Correct for docker compose and tests only. The router supports it. |
+
+**Tradeoff.** The router sees a new pod up to 2 s late. It also sees a removed pod up to 2 s late. The `preStop: sleep 15` on the model server covers the removal: the pod continues to serve while the router updates its list.
 
 ## 6. Failure modes
 
