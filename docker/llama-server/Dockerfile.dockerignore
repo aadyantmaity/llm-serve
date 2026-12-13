@@ -1,0 +1,5 @@
+# BuildKit uses <Dockerfile>.dockerignore in preference to the repo-root
+# .dockerignore. The context is the repo root, which holds models/ (~470 MB)
+# and third_party/, so send only the one file this image needs.
+*
+!scripts/download-model.sh
