@@ -475,7 +475,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 
 The scaler sets exactly 1 replica, not `ceil(waiting / 4)`. One replica stops the timeout. When that replica serves, the normal scale-up rule sees the real queue and adds more.
 
-**Measured.** In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, our estimate is 1.5 to 2 minutes, because the cluster autoscaler must add a node. We did not measure it yet.
+**Measured.** In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, the median was 84.7 s (3 runs): approximately 47 s for the new node and 28 s for the image pull. With a node that already has the image, the median was 5.2 s. Refer to [results/gke/README.md](results/gke/README.md).
 
 **Why.** An idle e2-standard-2 llama node costs approximately 0.067 USD each hour and does no work. The router holds requests, so a cold start is slow but it is not an error.
 
@@ -760,7 +760,7 @@ Each node also costs approximately 0.01 USD/h for its disk and its IP address. T
 | Cross-compile llama.cpp for amd64 on arm64 | Possible, but a C++ cross toolchain is more work than a native amd64 build. |
 | GitHub Actions on amd64 runners | A good option for CI. It needs credentials for Artifact Registry in GitHub. |
 
-**Tradeoff.** The default Cloud Build machine has a free tier of 2,500 build-minutes each month. A faster machine (`BUILD_MACHINE=e2-highcpu-8`) is not free. **We did not run `make push` yet, so the Cloud Build configuration is not tested.**
+**Tradeoff.** The default Cloud Build machine has a free tier of 2,500 build-minutes each month. A faster machine (`BUILD_MACHINE=e2-highcpu-8`) is not free. We ran `make push` on 2026-12-13: 35.6 min on the default machine, in the free tier.
 
 ### 5.20 Metrics: TTFT and LLM-sized buckets
 
@@ -874,7 +874,7 @@ We compared the design documents with the code. Where they are different, the co
 | No authentication, TLS or per-client rate limits | Do not expose the router to the internet. | 1 |
 | One scaler replica, no leader election | If the scaler stops, there is no autoscaling and no scale from zero. | 5.13 |
 | CPU only, 0.5B model | The numbers do not apply to GPU serving. | 1 |
-| Not measured on GKE yet | The GKE cold start (estimate 1.5 to 2 minutes) and the Cloud Build configuration are not tested. | 5.10, 5.19 |
+| One GKE run only | The GKE numbers come from one cluster on one day (Intel Broadwell nodes). Refer to [results/gke/README.md](results/gke/README.md). | 5.10, 5.19 |
 | Benchmarks on a laptop | The M4 has performance and efficiency cores. The numbers show the shape of the results only. | 5.21 |
 | Prometheus has `emptyDir` storage | The metrics are lost when the pod stops. | |
 
@@ -892,7 +892,7 @@ We compared the design documents with the code. Where they are different, the co
 | 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
 | 9 | **Timeouts that depend on the prompt** (the fixed timeouts are done) | A long prompt needs more prompt-processing time than a short prompt. | Set the stream-idle limit for the first token from the prompt length. Use the measured prompt-processing speed. |
 | 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidate 1: a bounded internal queue that returns 503. The router already retries 503. Candidate 2: chunked prefill, so that a long prompt does not stop the decode of other slots. Candidate 3: an endpoint that gives the cached prefix hashes of each slot. The source build (5.15) can apply the patch. |
-| 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-2 nodes. |
+| 11 | **Endpoints in place of DNS** | A new pod joins the router at once. | On GKE, DNS caching delayed a new pod by up to 30 s. The router can watch the EndpointSlices of the Service through the Kubernetes API. This needs RBAC to list and watch EndpointSlices. |
 | 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
 
 ## 10. Interview cheat sheet

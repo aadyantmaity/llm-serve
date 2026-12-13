@@ -251,7 +251,7 @@ Decisions for the Job:
 | `backoffLimit: 0` | A failed benchmark must not run again without a person who sees it. |
 | `grafana/k6:2.4.0` | The same k6 version as the local benchmarks. |
 
-We did not run the Job on a cluster yet.
+We ran the Job on GKE on 2026-12-13 for all benchmarks in `results/gke/`. Refer to [results/gke/README.md](../../results/gke/README.md).
 
 ### Hourly cost
 
@@ -304,7 +304,7 @@ For benchmarks that measure latency, use on-demand VMs. A preemption during a be
 
 **Permissions.** If the push fails with "permission denied", give the Cloud Build service account the role `roles/artifactregistry.writer`.
 
-We did not run `make push` in this work. Thus the Cloud Build configuration is not tested.
+We ran `make push` on 2026-12-13. The build took 35.6 min on the default machine: llama-server 34.7 min, scaler 7.1 min and router 3.0 min, at the same time. BuildKit worked with `gcr.io/cloud-builders/docker`.
 
 The image tag is the short git commit (`TAG`). Run `make push` and `make deploy` at the same commit, or give the same `TAG=...` to both.
 
@@ -377,10 +377,15 @@ The second run (`LOAD_PORT=28500 METRICS_PORT=29590`) passed:
 |---|---|---|
 | CPU architecture | arm64 (Mac) | amd64 |
 | Nodes | One node for all pods | system pool (`default-pool`) and `llama` pool |
-| Scale from zero | The image is already on the node. Only the pod start and the model load. | The cluster autoscaler must add a node (approximately 1 minute), and the node must pull the image (approximately 10 to 20 s). |
+| Scale from zero | The image is already on the node. Only the pod start and the model load. Median 4.6 s. | The cluster autoscaler must add a node (approximately 47 s), and the node must pull the image (approximately 28 s). Median 84.7 s. |
 | llama-server CPU | 2 threads, limit 2, on Apple M-series cores | 1 thread, limit 1.25, on e2 vCPUs (slower cores) |
 | Scaler windows | Short (60 s to zero) | Code defaults (5 minutes to zero) |
 | Images | `kind load`, no registry | Artifact Registry, built by Cloud Build |
 | Cost | Free | Refer to "Hourly cost" |
 
-The cold start on GKE from 0 nodes is thus much longer than in kind. Our estimate is 1.5 to 2 minutes. This is less than the router `COLD_START_TIMEOUT` (180 s) and the scaler `STARTUP_GRACE` (3 minutes). We must measure it on GKE.
+The cold start on GKE from 0 nodes is thus much longer than in kind. We measured 84.2 to 90.7 s (3 runs). With a llama node that already has the image, it was 4.4 to 10.9 s. Both are less than the router `COLD_START_TIMEOUT` (180 s) and the scaler `STARTUP_GRACE` (3 minutes). Refer to [results/gke/README.md](../../results/gke/README.md).
+
+Two more differences that we found on GKE:
+
+- **DNS caching.** NodeLocal DNSCache keeps a `cluster.local` answer for up to 30 s. The router thus sees a new pod up to 30 s late. In kind, CoreDNS uses a TTL of 5 s.
+- **CPU speed.** One e2 thread is much slower than one M4 core. The router needs `BACKEND_STREAM_IDLE_TIMEOUT=180s`, because a long prefill sends no bytes for more than 30 s.
