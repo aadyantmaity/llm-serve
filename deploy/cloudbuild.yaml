@@ -13,7 +13,7 @@
 # BuildKit is necessary: the Dockerfiles use --platform=$BUILDPLATFORM,
 # RUN --mount=type=cache and per-Dockerfile .dockerignore files.
 substitutions:
-  _REGISTRY: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve
+  _REGISTRY: us-west1-docker.pkg.dev/llm-serving-517618/llm-serve
   _TAG: dev
 
 steps:

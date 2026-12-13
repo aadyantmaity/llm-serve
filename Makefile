@@ -8,7 +8,7 @@
 SHELL := /bin/bash
 
 # ---- GKE settings (override on the command line: make up SPOT=1) ----------
-PROJECT         ?= llm-serving-517608
+PROJECT         ?= llm-serving-517618
 REGION          ?= us-west1
 ZONE            ?= us-west1-a
 CLUSTER         ?= llm-serve

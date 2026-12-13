@@ -141,7 +141,7 @@ The base uses short image names (`router`, `scaler`, `llama-server`). Each overl
 
 | Setting | kind overlay | gke overlay |
 |---|---|---|
-| Images | `llm-serve/<name>:dev`, loaded with `kind load` | `us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/<name>:<git commit>` |
+| Images | `llm-serve/<name>:dev`, loaded with `kind load` | `us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/<name>:<git commit>` |
 | `imagePullPolicy` | `IfNotPresent`. There is no registry. | Default (`IfNotPresent` for a fixed tag) |
 | llama-server CPU | request 1, limit 2, 2 threads | request 3, limit 3, 3 threads (base) |
 | llama-server memory | request 1 GiB, limit 1.5 GiB | 2 GiB (base) |

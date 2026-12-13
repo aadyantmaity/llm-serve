@@ -54,4 +54,4 @@ Go module: `github.com/aadyantmaity/llm-serve/scaler`
 | Services | `llama-server-headless` (clusterIP: None), `router` |
 
 ## Images
-`us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/{router,scaler,llama-server}:<tag>`
+`us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/{router,scaler,llama-server}:<tag>`

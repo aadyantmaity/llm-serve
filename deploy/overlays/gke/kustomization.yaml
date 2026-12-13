@@ -12,9 +12,9 @@ resources:
   - ../../base
 
 images:
-  - {name: router, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/router, newTag: TAG}
-  - {name: scaler, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/scaler, newTag: TAG}
-  - {name: llama-server, newName: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/llama-server, newTag: TAG}
+  - {name: router, newName: us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/router, newTag: TAG}
+  - {name: scaler, newName: us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/scaler, newTag: TAG}
+  - {name: llama-server, newName: us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/llama-server, newTag: TAG}
 
 patches:
   # llama-server runs only on the "llama" node pool (e2-standard-4,
