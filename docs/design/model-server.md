@@ -5,7 +5,7 @@ The model server is the standard llama.cpp `llama-server` program. The image con
 | Item | Value |
 |---|---|
 | llama.cpp release | **`b13235`** (commit `6790357d4f99d81e3ead72b4e7f64e33467d6066`) |
-| Image base | `ghcr.io/ggml-org/llama.cpp:server-b13235` (multi-arch: amd64, arm64) |
+| Image | Built from llama.cpp source (`b13235`) on `debian:trixie-slim`, CPU only, amd64 and arm64 |
 | Model | `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, file `qwen2.5-0.5b-instruct-q4_k_m.gguf` |
 | HF revision | `9217f5db79a29953eb74d5343926648285ec7e67` |
 | Model sha256 | `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db` (491,400,032 bytes) |
@@ -57,7 +57,7 @@ logs `n_threads = 2`, `n_slots = 8, n_ctx_slot = 2048`.
 | `LLAMA_ARG_CONT_BATCHING` | 1 | 1 | A new request joins the active batch between two decode steps. This is the default. We set it to make the configuration clear. |
 | `LLAMA_ARG_KV_UNIFIED` | 0 | 0 | Each slot gets one fixed part of the KV cache. Thus the context for each slot is exactly ctx/parallel. |
 | `LLAMA_ARG_THREADS` | 3 | auto | The number of compute threads. Refer to "Threads and cores". |
-| `LLAMA_ARG_N_GPU_LAYERS` | 0 | default (Metal) | The deployment target has no GPU. Set 0 locally to copy the target behavior. |
+| `LLAMA_ARG_N_GPU_LAYERS` | not set | default (Metal) | The image has no GPU backend. Locally, set 0 to copy the CPU-only behavior of the image. |
 | `LLAMA_ARG_CACHE_RAM` | 512 | default (8192) | The maximum size of the prompt cache in host RAM, in MiB. Refer to "Surprises". |
 | `LLAMA_ARG_ENDPOINT_METRICS` | 1 | 1 | Enables the Prometheus `/metrics` endpoint on the server. |
 | `LLAMA_ARG_HOST` / `PORT` | 0.0.0.0 / 8080 | 127.0.0.1 / 8080 | |
@@ -124,14 +124,50 @@ This project measures the cold start from zero replicas, so cold start is import
 
 A separate build stage downloads the model. This stage uses `--platform=$BUILDPLATFORM`. A GGUF file is the same for all CPU architectures. Thus a multi-arch build downloads the file one time, on the native platform. The amd64 image and the arm64 image copy the same verified file.
 
-## Official base image or build from source
+## Build from source or use the official image
 
-Selected: `FROM ghcr.io/ggml-org/llama.cpp:server-b13235`.
+Selected: a multi-stage build from the pinned llama.cpp source, on `debian:trixie-slim`. The Dockerfile has three stages:
 
-- **The image is already multi-arch** (amd64 and arm64 manifests). A source build in the Dockerfile must compile C++ under QEMU for the other architecture. This is approximately 10 times slower (tens of minutes for each build).
-- **The image gives good CPU performance on all x86 CPUs.** The official amd64 build uses `GGML_BACKEND_DL` and `GGML_CPU_ALL_VARIANTS`. It contains kernels for each x86 feature level (AVX2, AVX-512 and others). At runtime, it selects the best kernel for the CPU. A source build must also solve this problem. `-march=native` is fast, but it can fail with SIGILL on a different GKE CPU generation. A generic build is safe but slow.
-- **The image uses the same release as the local build** (one tag pin). The CI of the upstream project built the image.
-- The disadvantage: we cannot control the compile flags. If the benchmark needs a special flag, the alternative is a two-stage source build with the same tag.
+| Stage | Base | Function |
+|---|---|---|
+| `model` | `alpine:3.20`, on the build platform | Downloads the GGUF file and verifies the sha256. |
+| `build` | `debian:trixie-slim` with `build-essential`, `cmake`, `git` | Clones tag `b13235`, verifies the commit, and compiles `llama-server`. |
+| runtime | `debian:trixie-slim` with `libgomp1`, `curl` | Contains only `llama-server`, its `.so` files and the model. |
+
+The CMake flags for the CPU:
+
+| Flag | Reason |
+|---|---|
+| `GGML_NATIVE=OFF` | The compiler does not tune the code for the CPU of the build machine. A `-march=native` binary can fail with SIGILL on a node with a different CPU. |
+| `GGML_BACKEND_DL=ON` and `GGML_CPU_ALL_VARIANTS=ON` | The build makes one CPU backend `.so` file for each CPU feature level. On x86, this includes SSE4.2, AVX2 and AVX-512. At startup, ggml loads the best file for the CPU. Thus the image uses AVX2 on an e2-standard-4 and also runs on older CPUs. |
+| `LLAMA_OPENSSL=OFF` | The server does not download models from URLs. |
+| `LLAMA_USE_PREBUILT_UI=OFF` | The server does not need the web chat UI. |
+
+Reasons for the source build:
+
+- **Exact source pin.** The build clones the tag and then compares the commit with `6790357d…`. If the tag moves, the build fails.
+- **Control of the CPU flags.** We can see and change each flag. The batching benchmark can need this.
+- **Smaller runtime.** The official image uses Ubuntu with Python and ffmpeg. Our runtime has only Debian slim, `libgomp1` and `curl`.
+- **Patches.** A C++ change to llama.cpp is a possible future task. A source build can apply a patch before the compile step.
+- **A practical reason.** The local Docker store had a damaged copy of the Ubuntu base layer of the official image. The source build does not use that layer.
+
+The incident: during development, the host disk became full while Docker pulled the official image. Docker wrote the Ubuntu base layer incompletely. 14,049 files in that layer had a size of 0 bytes, for example `libc.so.6` and `dash`. Each container from that image failed with `exec format error`. A new pull did not repair the layer, because Docker kept the damaged copy. We did not purge the Docker data, because other projects on the same machine use it.
+
+Why `debian:trixie-slim` and not `debian:bookworm-slim`: the arm64 CPU variants include armv9.2 with SME. GCC 12 in bookworm does not know these `-march` values, and the build failed. GCC 14 in trixie compiles them.
+
+The alternative: `FROM ghcr.io/ggml-org/llama.cpp:server-b13235`.
+
+- Advantages: the upstream CI builds it, it is multi-arch, and it uses the same `GGML_CPU_ALL_VARIANTS` method. An image build with it takes seconds, not minutes.
+- Disadvantages: we cannot control the flags or apply patches, and the image is larger (316 MB compressed base on amd64).
+
+The cost of the source build is build time. On the M4 with `-j 4`, the compile step takes approximately 4.7 minutes, and the full image build takes 5.6 minutes.
+
+The builder stage uses little disk:
+
+- The build context contains only `scripts/download-model.sh`. `Dockerfile.dockerignore` excludes `models/`, `third_party/` and `.git`.
+- The clone is shallow (`--depth 1`).
+- The build compiles only the `llama-server` target. With `GGML_BACKEND_DL`, this target also builds all CPU variant files.
+- One `RUN` step clones, compiles, copies the result to `/out` and deletes `/src`. Thus the build cache keeps approximately 30 MB, not the source and object files. An amd64 build on an arm64 Mac runs under QEMU emulation and is much slower. For the GKE image, build on an amd64 machine (for example Cloud Build) or use cross-compilation.
 
 ## HTTP API (verified with b13235)
 
@@ -306,21 +342,38 @@ A new replica becomes ready after these steps:
 
 **Image size**
 
-| | amd64 | arm64 |
-|---|---|---|
-| Official base `server-b13235` (compressed) | 316 MB | 308 MB |
-| Model layer | 491 MB uncompressed (~477 MB compressed; quantized weights barely compress) | same |
-| **Total `llama-server:dev`** (compressed content) | **793 MB** | **786 MB** |
+| Part | Uncompressed (arm64) |
+|---|---|
+| `debian:trixie-slim` | 110 MB |
+| `libgomp1` and `curl` | 15 MB |
+| `llama-server` and its `.so` files (`/app`) | 28.5 MB |
+| Model (`/models/model.gguf`) | 491 MB |
 
-The model is approximately 60% of the image. Most of the remaining size is the Ubuntu files and Python in the official image. A smaller base (distroless with only `llama-server` and its `.so` files) can remove approximately 250 MB from the pull. We did not do this yet, because it needs a source build of llama.cpp (refer to the section above).
+| Image | arm64 (compressed content) | amd64 (compressed content) |
+|---|---|---|
+| **`llama-server:dev`, source build on Debian (selected)** | **524 MB** | not built locally (see below) |
+| Earlier version, `FROM` the official image | 786 MB | 793 MB |
+
+The model is approximately 90% of the compressed image. Quantized weights do not compress much. The source build is approximately 260 MB smaller than the official image, because the runtime has no Python and no ffmpeg.
+
+`/app` contains one CPU backend file for each CPU feature level. On arm64 there are 8 files (`libggml-cpu-armv8.0_1.so` to `libggml-cpu-armv9.2_2.so`), approximately 1 MB each. In Docker on the M4, the server log shows `NEON = 1 | DOTPROD = 1 | FP16_VA = 1`. Thus ggml selected an armv8.2 variant with dot-product instructions.
 
 **Measured time from container start to `/health` 200.** The image was local, and the model file was in the host page cache.
 
 | Image | Tests | Start to 200 |
 |---|---|---|
-| linux/amd64, with QEMU/Rosetta emulation on the M4 | 3 | 1.19 s, 1.28 s, 1.16 s |
-| linux/arm64, native | | Not measured. The local Docker store has a damaged copy of the arm64 base layer. |
+| **linux/arm64 source build, native (selected image)** | 5 | 1.64 s (first), then 0.81 s, 0.72 s, 0.72 s, 0.73 s |
+| linux/arm64 source build, an earlier test of the same Dockerfile | 5 | 1.11 s (first), then 0.81 s, 0.77 s, 0.80 s, 0.79 s |
+| linux/amd64 official-image version, with emulation (earlier) | 3 | 1.19 s, 1.28 s, 1.16 s |
 | Native macOS build (`run-llama-local.sh`, CPU), for comparison | several | 0.7 s with the file in the page cache, 16.5 s without it |
+
+The server log of the arm64 container shows the steps of the start. The model load starts at 0.03 s. The server listens at 0.57 s. The remaining time is the container creation and the start of the Docker process.
+
+The first start of a new image is slower (1.1-1.6 s), because the host reads the model file into the page cache. The subsequent starts take approximately 0.75 s.
+
+With 3 threads, the arm64 container gave 108-122 tok/s prefill and 62 tok/s decode (one request, 128 tokens). This is almost equal to the native macOS CPU result for 3 threads. The idle container used 385 MiB of RAM after one request.
+
+We did not build the amd64 image on the Mac. An amd64 compile under QEMU emulation is very slow, and the Mac did not have sufficient free disk. The GKE image will come from `docker buildx` or Cloud Build on an amd64 machine. The Dockerfile has no architecture-specific steps. On amd64, `GGML_CPU_ALL_VARIANTS` makes the x86 variants (SSE4.2 to AVX-512) and not the ARM variants.
 
 The measurement method:
 
@@ -331,7 +384,7 @@ The measurement method:
 **Expected scale-from-zero behavior on GKE.** These are estimates. We will measure them on GKE.
 
 - With the model file in the page cache, the model loads in approximately 1 s.
-- On a node without the image, the **image pull** uses most of the time. The image is approximately 790 MB. From Artifact Registry in the same region, the pull and decompression take approximately 10-20 s.
+- On a node without the image, the **image pull** uses most of the time. The image is approximately 525 MB. From Artifact Registry in the same region, the pull and decompression take approximately 10-20 s.
 - On a new node, the server must **read the 491 MB GGUF file from the boot disk**. This takes some seconds on pd-balanced.
 - If a replica ran on the node before, these two costs are almost zero. A pod that restarts on the same node is ready in approximately 1-2 s.
 - For this reason, the pod does not download the model at startup. That download adds 470 MB from the internet to *each* new pod. In our tests, it took approximately 45-90 s, because the HF throughput changes.
