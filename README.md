@@ -149,13 +149,14 @@ make kind-down
 > - The idle cluster costs approximately 0.07 USD each hour (1.70 USD each day).
 > - With 3 model nodes (the maximum), it costs approximately 0.27 USD each hour.
 > - Each node also costs approximately 0.01 USD each hour for its disk and its IP address.
-> - The account is a free trial: 300 USD of credits that expire on 2027-03-14. A budget alert at 50 USD each month shows the spend.
+> - The account is paid. The remaining free-trial credit is used first, then the card is charged. A budget alert is set.
+> - With `LLAMA_MACHINE=c2d-standard-2` (faster cores), each model node costs approximately 0.09 USD each hour.
 >
 > For the details, refer to [docs/design/deploy.md](docs/design/deploy.md).
 >
 > **Run `make down` at the end of every session.**
 
-The free trial allows a maximum of 8 vCPUs at the same time. The cluster uses 1 system node (2 vCPUs) and a maximum of 3 model nodes (2 vCPUs each). The 4 nodes also use all 4 external IP addresses of the project. `make up` refuses a configuration above the project quotas. A free-trial account cannot use GPUs.
+The project quotas limit the cluster: 12 vCPUs in all regions, 8 E2 vCPUs and 4 external IP addresses (one for each node). The cluster uses 1 system node (2 vCPUs) and a maximum of 3 model nodes (2 vCPUs each). `make up` refuses a configuration above the project quotas.
 
 The router has no external address. Use `kubectl port-forward` for access. For benchmarks on GKE, run k6 in the cluster: `make k6-gke K6_RATE=2`.
 
@@ -182,13 +183,15 @@ make registry                   # creates the repository; it does nothing if the
 
 ```sh
 make push
-make up                         # SPOT=1 for Spot VMs (not verified on a free trial)
+make up                         # LLAMA_MACHINE=c2d-standard-2 for faster nodes; SPOT=1 is not verified
 make deploy
 kubectl -n llm-serve port-forward svc/router 8000:8000
 make down
 ```
 
-`make push` is necessary only when the code changes. `make deploy` uses the images of the current git commit (`TAG`).
+`make push` builds only the images that changed. `make deploy` uses the tag of each image: the last commit that changed its files.
+
+For one unattended benchmark run that always ends with `make down`, run `make bench-gke`.
 
 ## Results
 

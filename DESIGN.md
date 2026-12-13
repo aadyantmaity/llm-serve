@@ -35,7 +35,7 @@ Each component has a detailed design document. This document gives the summary a
 - Keep the latency of accepted requests in a known range. Refuse extra requests early with 429.
 - Change the number of model servers with the queue depth. The number can go from 0 to N and from N to 0.
 - Continue to serve requests when a model server fails.
-- Keep the cost low. The idle cluster costs approximately 0.07 USD each hour. Model nodes cost money only when there is traffic. The GCP account is a free trial with a limit of 8 vCPUs.
+- Keep the cost low. The idle cluster costs approximately 0.07 USD each hour. Model nodes cost money only when there is traffic. The project quotas limit the cluster to 4 nodes (external IP addresses) and 12 vCPUs.
 - Make each part small, so that one person can explain it and test it.
 - Each number that we publish comes from a script in `bench/`. The results are in `results/`.
 
@@ -218,7 +218,7 @@ Each decision has four parts: **Decision**, **Why**, **Alternatives considered**
 | 5.15 | Build llama.cpp from source | Model server |
 | 5.16 | One model server with 1 thread on each e2-standard-2 | Model server |
 | 5.17 | `--parallel 4` and continuous batching | Model server |
-| 5.18 | Two node pools in 8 vCPUs, and Spot as an option | Infrastructure |
+| 5.18 | Two node pools inside the project quotas, and Spot as an option | Infrastructure |
 | 5.19 | Cloud Build for the amd64 images | Infrastructure |
 | 5.20 | Metrics: TTFT and LLM-sized buckets | Observability |
 | 5.21 | Benchmark method | Measurement |
@@ -648,7 +648,7 @@ The builder stage clones, compiles and deletes the source in one `RUN` step. Onl
 
 **Why.**
 
-- **The free trial allows 8 vCPUs.** The system node uses 2. Thus the llama pool has 6 vCPUs: 3 nodes of 2 vCPUs.
+- **The quotas allow 8 E2 vCPUs and 4 nodes.** The system node uses 2 vCPUs. Thus the llama pool has 6 vCPUs: 3 nodes of 2 vCPUs. `LLAMA_MACHINE=c2d-standard-2` is an option with faster cores (refer to deploy.md); the pod size stays the same.
 - **The pod fits with a margin.** An e2-standard-2 has 1.93 allocatable CPUs. On GKE, the DaemonSets on a llama node requested 0.30 CPU (measured). Thus 1.63 CPU is free, and the pod takes 1.25.
 - **One compute thread gets one full CPU.** The other 0.25 CPU is for the HTTP threads. Thus the CFS quota does not stop the compute thread.
 - **Threads must not be more than the CPU limit.** llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
@@ -663,7 +663,7 @@ The builder stage clones, compiles and deletes the source in one `RUN` step. Onl
 |---|---|
 | 1.5 CPU for each pod | Fits only if the DaemonSets use less than 0.43 CPU. A wrong estimate makes the pod stay Pending. |
 | 2 threads with a 1.25-CPU limit | CFS throttling makes the latency irregular. |
-| e2-standard-4 llama nodes, 3 threads | Before the free trial, this was the design. 2 llama nodes and the system node use 10 vCPUs, more than 8. |
+| e2-standard-4 llama nodes, 3 threads | This was the first design. 3 llama nodes and the system node use 14 vCPUs, more than the E2 quota (8) and `CPUS_ALL_REGIONS` (12). |
 | 1 llama node of e2-standard-4 and 1 thread on each of 3 pods | Fewer nodes, but 3 pods on one node divide the memory bandwidth. Also, the node never goes below 4 vCPUs when one pod runs. |
 
 **Tradeoff.** One thread gives less throughput for each pod than 3 threads. Approximately 0.4 CPU of each llama node is not used. After the first `make up`, examine the node with `kubectl describe node`, and increase the pod CPU if the margin is large. A scale-up on GKE needs a new node, which adds approximately one minute. The router has no CPU limit, because CFS throttling of the proxy adds latency to each token.
@@ -693,9 +693,9 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 
 **Tradeoff.** A prompt plus output longer than 2048 tokens gets 400 from llama-server. If you change `--parallel`, also change `MAX_INFLIGHT_PER_BACKEND` in the router and `TARGET_PER_REPLICA` in the scaler.
 
-### 5.18 Two node pools in 8 vCPUs, and Spot as an option
+### 5.18 Two node pools inside the project quotas, and Spot as an option
 
-**Decision.** GKE Standard, zonal, with two node pools. The total is a maximum of 8 vCPUs. Details: [deploy.md](docs/design/deploy.md#gke-node-pools).
+**Decision.** GKE Standard, zonal, with two node pools. The default total is a maximum of 4 nodes and 8 vCPUs. Details: [deploy.md](docs/design/deploy.md#gke-node-pools).
 
 | Pool | Machine | Nodes | vCPUs | Taint | Runs |
 |---|---|---|---|---|---|
@@ -704,8 +704,9 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 
 **Why.**
 
-- The GCP account is a free trial. It allows 8 vCPUs at the same time, and it has 300 USD of credits that expire on 2027-03-14. A budget alert at 50 USD each month shows the spend.
-- The project quotas: 8 E2 vCPUs, 250 GB of SSD disk and 4 external IP addresses. The maximum configuration (4 nodes) uses 8 vCPUs, 160 GB and 4 addresses.
+- The GCP account is paid. The remaining free-trial credit is used first, then the card. A budget alert is set.
+- The project quotas: 12 vCPUs in all regions, 8 E2 vCPUs (32 C2D, 32 N2, 8 C3, 8 N2D), 250 GB of SSD disk and 4 external IP addresses. The default maximum (4 nodes) uses 8 vCPUs, 160 GB and 4 addresses.
+- The 4 IP addresses limit the node count. Private nodes (no external address) with Private Google Access or Cloud NAT are the path to more nodes.
 - `make up` runs `check-quota` first. It refuses a configuration above one of these quotas.
 - Each node has a 40 GB pd-balanced disk. The GKE default (100 GB) would need 400 GB for 4 nodes.
 - No address is free for a LoadBalancer. Thus the router Service is ClusterIP. GKE benchmarks run k6 as a Job in the cluster (`make k6-gke`), because a port-forward would be the bottleneck.
@@ -716,7 +717,7 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 - The taint keeps all other pods off the llama nodes. Thus the cluster autoscaler can remove a llama node when its model server stops.
 - e2-medium is too small for the system pool. The GKE system pods request approximately 0.7 CPU, and an e2-medium has approximately 0.94 allocatable.
 - `--autoscaling-profile optimize-utilization` removes empty nodes faster than the default profile.
-- A free-trial account cannot use GPUs.
+- No GPU nodes: the project has no GPU quota, and the design is CPU only.
 
 **Cost** (approximate us-west1 list prices, VM prices only; verify before `make up`):
 
@@ -750,7 +751,7 @@ Each node also costs approximately 0.01 USD/h for its disk and its IP address. T
 - An amd64 compile of llama.cpp under QEMU emulation is very slow and needs several GB of free disk. The Mac did not have sufficient free disk.
 - Cloud Build machines are amd64, so the compile is native. The three builds run at the same time.
 - `.gcloudignore` uploads only `docker/`, `router/`, `scaler/` and `scripts/`. It does not upload `models/` (470 MB) or `third_party/`.
-- The image tag is the short git commit. `make deploy` replaces the `:TAG` placeholder with that commit, so a deploy always names an exact image.
+- Each image tag is the last git commit that changed the files of the image. `make push` builds only the images that are not in Artifact Registry. The llama.cpp compile is in a separate base image (`llama-cpp-base:<llama.cpp tag>`), so it runs only when the llama.cpp tag changes. `make deploy` replaces the `:TAG` placeholder with these tags.
 
 **Alternatives considered.**
 
@@ -838,7 +839,7 @@ Other choices:
 | Overload (more requests than the slots and queues can hold) | The router returns 429 with `Retry-After: 1`. After 10 s of high demand, the scaler adds up to 2 replicas. | `router_rejected_total{reason="queue_full"}`, `router_backend_queue_depth`, `scaler_decisions_total{reason="high_load"}` |
 | A model server fails during a stream | The router cannot retry. It aborts the client connection, so that the partial answer does not look complete. | `router_requests_total` with status 200 and a short duration, router log "backend failed after the response started" |
 | A llama node stops, or Google stops a Spot VM (30 s notice) | The pods on the node stop. `preStop: sleep 15` gives running requests time to complete. The new pod needs a new node, so the next requests can wait in the cold-start hold. | Node events, `router_backend_healthy`, `router_waiting_for_backend` |
-| No capacity for a new pod (Spot not available, 3 nodes reached, or the 8-vCPU limit) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
+| No capacity for a new pod (Spot not available, 3 nodes reached, or a CPU or IP quota) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
 | The router stops | The full service stops (one replica). Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
 | The scaler stops | No autoscaling. The cluster keeps its size. At 0 replicas, requests wait 180 s and then get 503. | `up{job="scaler"}` = 0, no `scaler_decisions_total` increase |
 | The Kubernetes API fails, or a write gets Conflict | Read error: the scaler skips the tick. Write error: the next tick reads the state again and decides again. | `scaler_kube_api_errors_total`, scaler log |
@@ -922,7 +923,7 @@ Scale-up needs demand above `4 × n` for 10 s. Scale-down needs demand at or bel
 Streams that started on it stop, and the client sees a reset, not a false `[DONE]`. Queued and new requests get a connection error, and the router retries them on a different backend and ejects the dead one immediately. In kind, we killed 1 of 3 pods under load, and 403 of 406 requests returned 200.
 
 **9. How did you size the CPU and the batching?**
-The free trial allows 8 vCPUs, so each llama node is an e2-standard-2 with approximately 1.93 allocatable CPUs. The DaemonSets use 0.30 (measured on GKE). One pod of 1.25 CPU with 1 thread fits with a margin. Threads must not be more than the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
+The quotas allow 8 E2 vCPUs and 4 nodes, so each llama node is an e2-standard-2 with approximately 1.93 allocatable CPUs. The DaemonSets use 0.30 (measured on GKE). One pod of 1.25 CPU with 1 thread fits with a margin. Threads must not be more than the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
 
 **10. How do you know that your benchmark numbers are correct?**
 TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix. k6 uses an open arrival model, and each cell starts new servers and runs 3 times.
