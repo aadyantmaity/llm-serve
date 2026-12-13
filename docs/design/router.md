@@ -1,8 +1,9 @@
 # Router design
 
-The router is the front door of llm-serve. It receives OpenAI-style completion requests, chooses a llama-server replica, and streams the answer back. It also gives the autoscaler the load numbers it needs.
+The router is the entry point of llm-serve. It receives OpenAI-style completion requests. It selects a llama-server replica and streams the answer to the client. It also gives load numbers to the autoscaler.
 
-Code: `router/` (Go module `github.com/aadyantmaity/llm-serve/router`). Interfaces: [docs/CONTRACT.md](../CONTRACT.md).
+- Code: `router/` (Go module `github.com/aadyantmaity/llm-serve/router`).
+- Interfaces: [docs/CONTRACT.md](../CONTRACT.md).
 
 ## 1. Architecture
 
@@ -18,49 +19,59 @@ Code: `router/` (Go module `github.com/aadyantmaity/llm-serve/router`). Interfac
                        scaler
 ```
 
-| Package | Job |
+| Package | Function |
 |---|---|
-| `internal/config` | Read settings from env vars, with flags as overrides. |
-| `internal/discovery` | Find backend addresses: a static `BACKENDS` list, or the A records of a headless Service (`BACKEND_DNS`). |
-| `internal/backend` | `Backend` (one pod), `Limiter` (its slots and FIFO queue), `Pool` (the set of backends and their health). |
-| `internal/policy` | Choose a backend: `round-robin`, `least-outstanding`, `prefix-hash`. |
-| `internal/proxy` | The HTTP handlers: request lifecycle, forwarding, retries, cold start, `/internal/load`. |
-| `internal/metrics` | Prometheus metrics. |
-| `internal/fakellm`, `cmd/fakebackend` | A fake llama-server for tests and overhead measurements. |
+| `internal/config` | Reads the settings from environment variables. Flags override them. |
+| `internal/discovery` | Finds the backend addresses. It uses a static `BACKENDS` list or the A records of a headless Service (`BACKEND_DNS`). |
+| `internal/backend` | `Backend` is one pod. `Limiter` is its slots and its FIFO queue. `Pool` is the set of backends and their health. |
+| `internal/policy` | Selects a backend: `round-robin`, `least-outstanding` or `prefix-hash`. |
+| `internal/proxy` | The HTTP handlers: request lifecycle, forwarding, retries, cold start and `/internal/load`. |
+| `internal/metrics` | The Prometheus metrics. |
+| `internal/fakellm`, `cmd/fakebackend` | A fake llama-server for tests and for overhead measurements. |
 
-Each part is behind a small interface or type so that tests can replace it. Discovery reports a full address list to a callback, so a test can call `Pool.Update` directly. A policy receives its candidates as a slice, so a test can build backends and set their load. The fake backend is a normal `http.Handler`, so tests run it with `httptest`.
+Each part has a small interface or type. Thus, tests can replace each part:
+
+- Discovery sends a full address list to a callback. A test can call `Pool.Update` directly.
+- A policy receives its candidates as a slice. A test can make backends and set their load.
+- The fake backend is a normal `http.Handler`. Tests run it with `httptest`.
 
 ## 2. Request lifecycle
 
-1. **Read the body** (limit 8 MiB → 413). The router keeps the body in memory because a retry must send it again.
-2. **Parse a little of it**: `stream` (for metric labels) and the routing key (for `prefix-hash`). The router forwards the original bytes, not a re-encoded copy. It does not validate the request; llama-server does that and its 400 goes back to the client.
-3. **Cold-start hold**. If no backend is healthy, the request waits until one is healthy or `COLD_START_TIMEOUT` (180s) passes. While it waits it counts in `waiting_for_backend`. After the timeout the client gets 503.
-4. **Choose a backend**. The policy chooses from the healthy backends that this request has not tried yet.
-5. **Take a slot** on that backend (see section 4). If its queue is full, try the other backends, least loaded first. If every queue is full: 429 with `Retry-After`.
-6. **Forward**. Send the request with the client's context. Copy the status and headers, flush them, then copy the body and flush after every read.
-7. **Retry or finish**. If the attempt failed before any byte reached the client, retry on another backend (section 5). Otherwise the request is done.
-8. **Release the slot** and record metrics.
+1. **Read the body.** The limit is 8 MiB (else 413). The router keeps the body in memory, because a retry must send it again.
+2. **Parse a small part of the body.** The router reads `stream` (for metric labels) and the routing key (for `prefix-hash`). It forwards the original bytes, not a new encoding. It does not validate the request. llama-server validates it, and the router sends its 400 to the client.
+3. **Hold the request during a cold start.** If no backend is healthy, the request waits. It waits until a backend is healthy or until `COLD_START_TIMEOUT` (180s) ends. During the wait, the request counts in `waiting_for_backend`. After the timeout, the client gets 503.
+4. **Select a backend.** The policy selects from the healthy backends that this request did not try yet.
+5. **Get a slot on that backend** (see section 4). If its queue is full, the router tries the other backends, the least loaded first. If all queues are full, the client gets **429** with `Retry-After`.
+6. **Forward the request.** The router sends the request with the context of the client. It copies the status and the headers and flushes them. Then it copies the body and flushes after each read.
+7. **Retry or stop.** If the attempt failed before the client got a byte, the router retries on a different backend (section 5). Else the request is complete.
+8. **Release the slot** and record the metrics.
 
 ### Streaming
 
-llama-server sends one SSE event (`data: {...}\n\n`) per token or small group of tokens and flushes it. The router must not add delay per token:
+llama-server sends one SSE event (`data: {...}\n\n`) for each token or small group of tokens. It flushes each event. The router must not add a delay to each token:
 
-- It flushes the response headers at once, so the client knows the request was accepted before the first token.
-- It reads the backend body into a 32 KiB buffer and writes and flushes whatever each read returns. A read returns as soon as some bytes are available, so each event is passed on as it arrives. `io.Copy` would not flush, and the client would see tokens only when net/http's 4 KiB buffer filled.
-- The transport has `DisableCompression: true`. Otherwise Go asks the backend for gzip and decompresses it, and the decompressor buffers.
-- The router does not parse the events. It copies bytes, so it works for any streaming format.
+- The router flushes the response headers immediately. Thus, the client knows that the router accepted the request before the first token.
+- The router reads the backend body into a 32 KiB buffer. It writes and flushes the data from each read. A read returns when some bytes are available, so the router sends each event when it arrives. `io.Copy` does not flush. With `io.Copy`, the client gets tokens only when the 4 KiB buffer of net/http is full.
+- The transport has `DisableCompression: true`. Without this setting, Go requests gzip from the backend and decompresses it. The decompressor keeps data in a buffer.
+- The router does not parse the events. It copies bytes, so it works with all streaming formats.
 
 ### Cancellation
 
-The backend request uses the client's request context. When the client disconnects, net/http cancels that context, the transport closes the backend connection, and llama-server sees the closed socket and stops generating. A slot that would keep generating tokens for nobody is freed. A request that is waiting in a queue or in the cold-start hold also leaves at once when its client goes away.
+The backend request uses the request context of the client. When the client disconnects, the sequence is as follows:
 
-### When a backend fails mid-stream
+1. net/http cancels the context.
+2. The transport closes the backend connection.
+3. llama-server detects the closed socket and stops the generation.
 
-The router cannot retry (section 5). It aborts the client connection (`panic(http.ErrAbortHandler)`, the same as `httputil.ReverseProxy`). If it ended the response normally, the chunked encoding would end cleanly and a client could take a truncated answer for a complete one.
+Thus, the slot does not generate tokens for a client that is not there. A request in a queue or in the cold-start hold also stops immediately when its client disconnects.
+
+### A backend failure during a stream
+
+The router cannot retry in this case (section 5). It aborts the client connection with `panic(http.ErrAbortHandler)`. `httputil.ReverseProxy` does the same. If the router ended the response normally, the chunked encoding would end correctly. Then a client could think that a partial answer is complete.
 
 ## 3. Routing policies
 
-All policies implement:
+All policies implement this interface:
 
 ```go
 type Policy interface {
@@ -69,97 +80,136 @@ type Policy interface {
 }
 ```
 
-The candidates are the healthy backends not yet tried for this request, so every policy gets health filtering and retry failover without extra code. "Load" of a backend means requests from this router that are running on it plus requests waiting in its queue.
+The candidates are the healthy backends that this request did not try yet. Thus, each policy gets health filters and retry failover without more code. The "load" of a backend is the number of requests from this router that run on it or wait in its queue.
 
 ### round-robin
 
-Sends requests to the backends in turn. It is the baseline.
-**Wins when** all requests cost about the same. **Loses** for LLMs, because one request can generate 5 tokens and the next 500: a backend can collect several long requests while another is idle.
+The router sends the requests to the backends in sequence. This policy is the baseline.
+
+- **Good when** all requests have approximately the same cost.
+- **Bad** for LLMs. One request can generate 5 tokens and the next request can generate 500. Thus, one backend can get many long requests while a different backend has no work.
 
 ### least-outstanding
 
-Sends each request to the backend with the lowest load. Ties (common at low load, when every count is 0) are broken round-robin, by starting the scan at a rotating index.
-**Wins when** request cost varies and is unknown, which is the normal LLM case: a backend that is busy with long generations keeps a high count and gets fewer new requests. It is the default. **Loses** cache locality: the next turn of a chat goes to any pod, which must compute the whole prompt again.
+The router sends each request to the backend with the lowest load. When loads are equal, the scan starts at a rotating index. Equal loads are frequent at low load, when all counts are 0. This policy is the default.
+
+- **Good when** the cost of a request changes and is not known. This is the usual case for LLMs. A backend with long generations keeps a high count, so it gets fewer new requests.
+- **Bad** for cache locality. The next turn of a chat can go to a different pod. That pod must compute the full prompt again.
 
 ### prefix-hash (consistent hashing with bounded loads)
 
-**Goal: KV cache reuse.** llama-server keeps the KV cache of the last prompt in each slot and reuses the longest common prefix for the next request. If all turns of a chat, or all requests with the same long system prompt, go to the same pod, that prefix is not computed again. This reduces time to first token, often by most of the prompt-processing time.
+**Goal: KV cache reuse.** llama-server keeps the KV cache of the last prompt in each slot. For the next request, it uses the longest common prefix again. Thus, the router must send all turns of a chat to the same pod. It must also send all requests with the same long system prompt to the same pod. Then the pod does not compute that prefix again. This decreases the time to first token, often by most of the prompt-processing time.
 
-**Routing key**, in order of preference:
+**Routing key.** The router uses the first item from this list that is available:
 
-1. `X-Session-ID` header. The client knows best which requests belong together.
+1. The `X-Session-ID` header. The client knows which requests are related.
 2. The OpenAI `user` field.
-3. Chat: the messages up to and including the first user message (system prompt and opening question), cut to `PREFIX_HASH_KEY_BYTES` (512). Every later turn of the conversation repeats these messages, so the key is the same for the whole chat. A key made from the whole message list would change at every turn.
-4. Completions: the first 512 bytes of the prompt. Requests that share this prefix also share that much KV cache. Limit: a prompt shorter than 512 bytes that grows on the next request gets a new key. Clients that want stickiness should send `X-Session-ID`.
-5. No key: fall back to least-outstanding. Hashing an empty key would send all such requests to one pod.
+3. For chat: the messages up to and including the first user message, cut to `PREFIX_HASH_KEY_BYTES` (512). These are the system prompt and the first question. All later turns of the chat contain these messages again, so the key does not change during the chat. A key from the full message list changes at each turn.
+4. For completions: the first 512 bytes of the prompt. Requests with the same 512-byte prefix also share that part of the KV cache. Limit: a prompt shorter than 512 bytes gets a new key when it becomes longer. For stickiness, clients must send `X-Session-ID`.
+5. No key: the router uses least-outstanding. If the router hashed an empty key, all these requests would go to one pod.
 
-**Hash ring.** Each backend has 100 points ("virtual nodes") on a ring of 64-bit hashes, at `hash(addr + "#" + i)`. A key is hashed to a point; the first backend clockwise is its home. With one point per backend the arcs would be very unequal; with v points the share of each backend varies by about 1/√v, so ±10% for 100 points. The ring is cached and rebuilt only when the candidate set changes.
+**Hash ring.** Each backend has 100 points ("virtual nodes") on a ring of 64-bit hashes. Each point is at `hash(addr + "#" + i)`. The router hashes the key to a point. The first backend in the clockwise direction is the "home" of the key.
 
-**Hash function.** SHA-256, first 8 bytes. It must give the same value in every router replica and after every restart, otherwise two router replicas would send one session to two pods. That rules out `hash/maphash`, which has a random seed per process. FNV is fast but spreads similar inputs (`pod#1`, `pod#2`) badly. SHA-256 of 512 bytes takes about a microsecond, which is nothing next to inference.
+- With one point for each backend, the arcs have very different lengths.
+- With v points for each backend, the share of each backend changes by approximately 1/√v. For 100 points, this is ±10%.
+- The router keeps the ring in a cache. It makes a new ring only when the set of candidates changes.
 
-**Bounded load** (Mirrokni, Thorup, Zadimoghaddam, Google, 2016). Plain consistent hashing sends a hot key (one very active session, or one system prompt shared by all users) to one pod, however busy it is. With bounded loads, a backend may take the request only if its load is below
+**Hash function.** The router uses SHA-256 and keeps the first 8 bytes. The hash must be the same in all router replicas and after each restart. If not, two router replicas send one session to two pods. Thus, `hash/maphash` is not possible, because it uses a random seed for each process. FNV is fast, but it does not distribute similar inputs (`pod#1`, `pod#2`) well. SHA-256 of 512 bytes takes approximately one microsecond, which is very small compared to inference.
+
+**Bounded load.** This method is from Mirrokni, Thorup and Zadimoghaddam (Google, 2016). With plain consistent hashing, a hot key goes to one pod at all loads. A hot key is, for example, a very active session or a system prompt that all users share. With bounded loads, a backend can accept the request only if its load is less than this capacity:
 
 ```
 capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 1.25
 ```
 
-If the home backend is at capacity, the walk continues clockwise to the next backend. The `+1` counts the request being placed; because the capacities add up to at least the total, some backend always has room. Properties:
+If the home backend is at capacity, the router continues clockwise to the next backend. The `+1` counts the new request. The sum of the capacities is equal to or more than the total load, so one backend always has space. The properties are:
 
 - No backend gets more than 25% above the average load.
-- A key moves away from its home only while the home is overloaded, and it then goes to a stable second choice (the next backend on the ring), which soon has a warm cache too.
-- c trades balance for cache hits: c = 1 is plain least-loaded (no locality), c = ∞ is plain consistent hashing (no balance). 1.25 is the example value from the paper; it is a starting point to tune with the benchmarks.
+- A key leaves its home only while the home has too much load. Then it goes to a stable second backend (the next backend on the ring). That backend soon has a warm cache too.
+- c sets the balance between load and cache hits. If c = 1, the policy is plain least-loaded (no locality). If c = ∞, the policy is plain consistent hashing (no balance). The value 1.25 is the example value from the paper. Adjust it with the benchmarks.
 
-**Minimal remapping.** When a backend is added, only keys on the arcs taken by its points move, about 1/n of all keys, and they all move to the new backend. When a backend is removed, only its keys move. With `hash(key) % n`, almost every key would move on every scale event and every warm cache would become useless. The unit tests check both directions.
+**Minimal remapping.** When the router adds a backend, only the keys on the arcs of its new points move. This is approximately 1/n of all keys, and all of them move to the new backend. When the router removes a backend, only the keys of that backend move. With `hash(key) % n`, almost all keys move at each scale event, and the warm caches become useless. The unit tests examine both directions.
 
-**Wins when** requests share prefixes: multi-turn chat, agents that resend a long context, a long common system prompt. **Loses** a little balance compared with least-outstanding when keys are not shared at all, and needs clients to send a key for short prompts.
+- **Good when** requests share prefixes. Examples are multi-turn chat, agents that send a long context again, and a long common system prompt.
+- **Bad when** requests share no keys. Then the balance is a little worse than least-outstanding. Also, clients must send a key for short prompts.
 
-**Limitation.** Load is the router replica's local view. With several router replicas, each one balances only its own requests. The ring itself is identical in all replicas, so stickiness holds across replicas.
+**Limit.** The load is the local view of one router replica. With many router replicas, each replica balances only its own requests. The hash ring is the same in all replicas, so stickiness is correct across replicas.
 
 ## 4. Queueing model
 
-Each backend has a `Limiter`: `MAX_INFLIGHT_PER_BACKEND` slots (default 4, set it equal to llama-server `--parallel`) and a FIFO wait queue of `MAX_QUEUE_PER_BACKEND` entries (default 16).
+Each backend has a `Limiter` with these limits:
 
-- A request that finds a free slot (and nobody waiting) runs at once.
-- Otherwise it joins the end of the queue. On `Release`, the slot goes directly to the oldest waiter. Each waiter has its own channel in a `container/list`, so the order is strictly FIFO. With a channel semaphore or `sync.Cond` the wake-up order is undefined and an unlucky request could wait much longer than the others.
-- If the queue is full, `Acquire` fails at once with `ErrQueueFull`. The router then tries the other backends, least loaded first. Only if every backend is full does the client get **429** with `Retry-After` (`RETRY_AFTER`, default 1s). So 429 always means "the whole fleet is full".
-- A waiter whose client disconnects leaves the queue. If `Release` handed it a slot at the same moment, it passes the slot on, so no slot leaks (a stress test checks this under `-race`).
+- `MAX_INFLIGHT_PER_BACKEND` slots (default 4). Set this value equal to `--parallel` of llama-server.
+- A FIFO queue of `MAX_QUEUE_PER_BACKEND` entries (default 16).
 
-**Why queue in the router at all?** llama-server runs `--parallel` slots and queues the rest internally, without a bound. If the router sent everything through, it could not see the waiting work (the scaler needs that number), could not move waiting work to another backend, and could not refuse work early.
+The `Limiter` operates as follows:
 
-**Why 429 instead of an unbounded queue?** Throughput is fixed by the hardware. When requests arrive faster than that, an unbounded queue does not serve more requests; it only makes every request wait longer, until clients time out and the work done for them is wasted. A bounded queue keeps latency bounded for the requests it accepts, and a fast 429 tells clients to back off. The queue depth is also the scaling signal: the scaler adds replicas when `queued` grows, so 429s should be short-lived. With 4 slots and 16 queue entries, a queued request waits at most about 4 generation times.
+- If a slot is free and no request waits, a new request runs immediately.
+- Else, the request goes to the end of the queue. At `Release`, the slot goes directly to the oldest request in the queue.
+- Each waiting request has its own channel in a `container/list`, so the order is strictly FIFO. With a channel semaphore or `sync.Cond`, the order is not defined. Then one request can wait much longer than the others.
+- If the queue is full, `Acquire` immediately returns `ErrQueueFull`. The router then tries the other backends, the least loaded first.
+- If all backends are full, the client gets **429** with `Retry-After` (`RETRY_AFTER`, default 1s). Thus, 429 always means "all backends are full".
+- If the client of a waiting request disconnects, the request leaves the queue. Sometimes `Release` gives a slot to that request at the same time. Then the request gives the slot to the next request, so no slot is lost. A stress test with `-race` examines this case.
+
+**Why does the router have a queue?** llama-server has `--parallel` slots and an internal queue with no limit. If the router sent all requests to llama-server, it could not do these things:
+
+- See the waiting requests. The scaler needs that number.
+- Move waiting requests to a different backend.
+- Refuse requests early.
+
+**Why 429 and not a queue with no limit?** The hardware sets the maximum throughput. When requests arrive faster than that, a queue with no limit does not serve more requests. It only makes each request wait longer. Then clients stop at their timeout, and the work for those requests is lost. A queue with a limit keeps the latency of accepted requests in a known range. A fast 429 tells clients to send fewer requests. Also, the queue depth is the scaling signal. The scaler adds replicas when `queued` increases, so 429 responses do not continue for a long time. With 4 slots and 16 queue entries, a request in the queue waits for approximately 4 generation times at most.
 
 ## 5. Retries
 
-The router retries an attempt on another backend if and only if all of these are true:
+The router retries an attempt on a different backend only when all of these conditions are true:
 
-1. It failed **before any byte was written to the client**: connection refused or reset, connect timeout (2s), or a 502 or 503 from the backend (llama-server answers 503 while it loads the model).
-2. The client is still connected.
-3. There is a healthy backend that this request has not tried yet.
-4. Fewer than `MAX_RETRIES` (2) retries were made.
+1. The attempt failed **before the client got a byte**. Failures of this type are: connection refused, connection reset, connect timeout (2s), and a 502 or 503 from the backend. llama-server sends 503 while it loads the model.
+2. The client is connected.
+3. A healthy backend is available that this request did not try.
+4. The router made fewer than `MAX_RETRIES` (2) retries.
 
-**Why this is safe.** A completion has no side effects. Running a prompt twice costs only compute, and the failed attempt usually did little work before failing. So, unlike a payment API, the router does not need idempotency keys.
+**Why is a retry safe?** A completion has no side effects. If the router runs a prompt two times, the only cost is compute. Usually, the failed attempt did little work before the failure. Thus, the router does not need idempotency keys, as a payment API does.
 
-**Why never after the response started.** Once the status line and some tokens reach the client, a second attempt would produce a different answer (sampling is random) and the client would get the start of one answer joined to a second answer. So after the first byte the router never retries; if the backend fails, the client connection is aborted (section 2).
+**Why no retry after the response starts?** After the status line and some tokens go to the client, a second attempt makes a different answer, because sampling is random. The client then gets the start of one answer and a second answer after it. Thus, the router never retries after the first byte. If the backend fails, the router aborts the client connection (section 2).
 
-Other rules: a 4xx or 500 from the backend is passed through (it is about the request, or a bug that would repeat). A connection error also ejects the backend from the routing set at once (passive ejection). If the failed backend was the last healthy one, the retry waits in the cold-start hold for a backend to come back.
+Other rules:
+
+- The router sends a 4xx or a 500 from the backend to the client without a retry. These errors are about the request, or they come from a bug that occurs again.
+- A connection error also removes the backend from the routing set immediately (passive ejection).
+- If the failed backend was the last healthy backend, the retry waits in the cold-start hold until a backend is healthy.
 
 ## 6. Discovery and health
 
-**Discovery** reports the full list of addresses whenever it changes. The pool makes its set equal to the list; backends that stay keep their queue and health state.
+**Discovery** sends the full address list each time the list changes. The pool makes its set equal to the list. Backends that stay in the list keep their queue and their health state.
 
-- `BACKENDS`: static list (docker compose, tests).
-- `BACKEND_DNS`: resolve a headless Service every 2s. A headless Service (`clusterIP: None`) returns one A record per ready pod instead of one virtual IP. The router needs the pod list: per-pod queues, per-pod health and hashing to a specific pod are impossible behind one kube-proxy IP. Polling DNS is simpler than a client-go watch on EndpointSlices and needs no RBAC; 2s is short next to model load time. "No such host" means zero ready pods (scaled to zero), so the list becomes empty. Any other DNS error keeps the last list, because a DNS hiccup says nothing about the pods.
+- `BACKENDS`: a static list, for docker compose and tests.
+- `BACKEND_DNS`: the router resolves a headless Service every 2s.
+  - A headless Service (`clusterIP: None`) returns one A record for each ready pod. A normal Service returns one virtual IP.
+  - The router needs the pod list. Per-pod queues, per-pod health and hashing to one pod are not possible behind one kube-proxy IP.
+  - DNS polling is simpler than a client-go watch on EndpointSlices, and it needs no RBAC. 2s is short compared to the model load time.
+  - "No such host" means zero ready pods (scale to zero). Then the list becomes empty.
+  - For all other DNS errors, the router keeps the last list. A DNS error gives no information about the pods.
 
-**Health checking.** One goroutine per backend polls `GET /health` every `HEALTH_CHECK_INTERVAL` (1s), timeout `HEALTH_CHECK_TIMEOUT` (1s).
+**Health checks.** One goroutine for each backend sends `GET /health` every `HEALTH_CHECK_INTERVAL` (1s). The timeout is `HEALTH_CHECK_TIMEOUT` (1s).
 
-- A new backend starts **unhealthy** and is probed at once. It joins after its first 200.
-- A healthy backend leaves after **2** failed probes in a row. One slow probe while the pod is busy should not remove capacity when it is most needed.
-- **Passive ejection**: a connection error on a real request removes the backend at once. It rejoins after its next good probe.
-- Health changes are broadcast by closing and replacing a channel. That wakes every request in the cold-start hold at once and works in a `select` with the request context (`sync.Cond` does not).
+| Event | Result |
+|---|---|
+| The router finds a new backend. | The backend is **unhealthy** at the start. The router sends a probe immediately. The backend joins after its first 200. |
+| 2 probes in sequence fail on a healthy backend. | The backend leaves the routing set. One slow probe on a busy pod must not remove capacity when the load is high. |
+| A real request gets a connection error (passive ejection). | The backend leaves the routing set immediately. It joins again after its next good probe. |
+
+The pool tells the waiting requests about health changes. To do this, it closes the current channel and makes a new channel. This action wakes all requests in the cold-start hold at the same time. A channel works in a `select` with the request context. `sync.Cond` does not.
 
 ## 7. Cold start and `/internal/load`
 
-When there are zero healthy backends (scale to zero, or every pod still loading the model), a request is held instead of failed. While held it counts in `waiting_for_backend`. The scaler sees `waiting_for_backend > 0` and scales from 0 to 1. When the pod's `/health` returns 200, all held requests continue. After `COLD_START_TIMEOUT` (180s) a held request gets 503.
+When there are zero healthy backends, the router holds each request and does not fail it. This occurs after a scale to zero, or when all pods load the model. The sequence is as follows:
+
+1. The held request counts in `waiting_for_backend`.
+2. The scaler sees `waiting_for_backend > 0` and scales from 0 to 1.
+3. The `/health` of the new pod returns 200.
+4. All held requests continue.
+
+If no backend is healthy after `COLD_START_TIMEOUT` (180s), the held request gets 503.
 
 `GET /internal/load` returns:
 
@@ -167,98 +217,122 @@ When there are zero healthy backends (scale to zero, or every pod still loading 
 {"queued": 3, "inflight": 4, "waiting_for_backend": 0, "healthy_backends": 2, "total_backends": 2}
 ```
 
-| Field | Exact meaning in this implementation |
+| Field | Meaning in this implementation |
 |---|---|
-| `queued` | Sum over all discovered backends (healthy or not) of requests waiting in the router's per-backend FIFO queue. |
-| `inflight` | Sum over all discovered backends of requests holding a slot, that is, sent to the model server and not finished. Includes streams still being copied. |
-| `waiting_for_backend` | Requests in the cold-start hold (zero healthy backends). Not included in `queued` or `inflight`. |
-| `healthy_backends` | Backends in the routing set (last probe good, not ejected). |
-| `total_backends` | Backends currently returned by discovery, healthy or not. |
+| `queued` | The number of requests in the per-backend FIFO queues of the router. The sum includes all discovered backends, healthy or not. |
+| `inflight` | The number of requests that have a slot. The router sent these requests to a model server, and they are not complete. This number includes streams that the router copies now. |
+| `waiting_for_backend` | The number of requests in the cold-start hold (zero healthy backends). `queued` and `inflight` do not include them. |
+| `healthy_backends` | The number of backends in the routing set: the last probe was good and the router did not eject the backend. |
+| `total_backends` | The number of backends that discovery returns now, healthy or not. |
 
-Requests that are still reading their body, or that are finishing on a backend that discovery has already removed, are not counted. The second case only happens during a scale-down, when the numbers are about to fall anyway.
+These requests are not in the counts:
 
-`GET /healthz` is the router's own liveness and always returns 200. It must not depend on backends: with zero model servers the router must stay up to hold requests and report `waiting_for_backend`.
+- Requests that send their body to the router at that time.
+- Requests that run on a backend that discovery removed. This occurs only during a scale-down, when the numbers become lower anyway.
+
+`GET /healthz` shows the liveness of the router process. It always returns 200. It must not depend on the backends. With zero model servers, the router must stay up to hold requests and to report `waiting_for_backend`.
 
 ## 8. Metrics
 
-| Metric | Type | Labels | Why |
+| Metric | Type | Labels | Purpose |
 |---|---|---|---|
-| `router_requests_total` | counter | `status`, `policy`, `backend` | Throughput and error rate per backend. `status="499"` means the client left first (nginx convention), so cancellations are not counted as errors. |
-| `router_request_duration_seconds` | histogram | `policy`, `stream` | End-to-end latency, including queue and cold-start waits. |
-| `router_time_to_first_byte_seconds` | histogram | `policy`, `stream` | For streams this is time to first token: queue wait plus prompt processing. It is the latency a chat user feels, and the number `prefix-hash` should improve. |
-| `router_queue_wait_seconds` | histogram | | Time waiting for a slot. Separates "the model is slow" from "we need more replicas". |
-| `router_requests_in_progress` | gauge | | Requests inside the router at any stage. |
-| `router_backend_inflight_requests` | gauge | `backend` | Slots in use per backend. |
-| `router_backend_queue_depth` | gauge | `backend` | Queue length per backend (the scaling signal). |
-| `router_backend_healthy` | gauge | `backend` | 1 if in the routing set. |
-| `router_waiting_for_backend` | gauge | | Requests in the cold-start hold. |
+| `router_requests_total` | counter | `status`, `policy`, `backend` | Throughput and error rate for each backend. `status="499"` means that the client disconnected first (nginx convention). Thus, cancellations do not count as errors. |
+| `router_request_duration_seconds` | histogram | `policy`, `stream` | End-to-end latency. It includes the queue wait and the cold-start wait. |
+| `router_time_to_first_byte_seconds` | histogram | `policy`, `stream` | For streams, this is the time to first token: queue wait plus prompt processing. Chat users feel this latency. `prefix-hash` must make it better. |
+| `router_queue_wait_seconds` | histogram | | The time in the queue. It shows the difference between "the model is slow" and "we need more replicas". |
+| `router_requests_in_progress` | gauge | | The number of requests in the router at all stages. |
+| `router_backend_inflight_requests` | gauge | `backend` | The slots in use for each backend. |
+| `router_backend_queue_depth` | gauge | `backend` | The queue length for each backend. This is the scaling signal. |
+| `router_backend_healthy` | gauge | `backend` | 1 if the backend is in the routing set. |
+| `router_waiting_for_backend` | gauge | | The number of requests in the cold-start hold. |
 | `router_retries_total` | counter | `reason` | `connect`, `status_502`, `status_503`. |
 | `router_rejected_total` | counter | `reason` | `queue_full` (429) and `cold_start_timeout` (503). |
 
-**Buckets.** The Prometheus defaults (5ms to 10s) suit web APIs. A completion from a 0.5B model on CPU takes from about 100ms (a few tokens) to over a minute (hundreds of tokens, or after a queue wait), and a cold-start hold lasts up to 180s. So:
+**Buckets.** The default Prometheus buckets (5ms to 10s) are for web APIs. A completion from a 0.5B model on a CPU takes from approximately 100ms (a few tokens) to more than one minute (hundreds of tokens, or a queue wait). A cold-start hold can continue for 180s. Thus, the router uses these buckets:
 
-- Duration: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 180, 300 s.
-- TTFB: 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 180 s (finer at the low end, where cache hits show).
-- Queue wait: 1ms to 60s.
+| Histogram | Buckets (seconds) |
+|---|---|
+| Duration | 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 180, 300 |
+| Time to first byte | 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 180 (more buckets at the low end, where cache hits show) |
+| Queue wait | 0.001 to 60 |
 
-The buckets roughly double, so the relative error of a quantile estimate is similar at every scale, and 12–13 buckets keep the series count small.
+Each bucket is approximately two times the previous bucket. Thus, the relative error of a quantile estimate is almost the same at all scales. 12 or 13 buckets keep the number of series small.
 
-**Per-backend gauges are read at scrape time** by a custom collector, from the limiters and the pool. Updating gauges at every change would be a second copy of the state that can drift, and removed backends would leave stale series.
+**Per-backend gauges.** A custom collector reads them from the limiters and the pool at each scrape. If the router updated gauges at each change, the gauges would be a second copy of the state. That copy can become incorrect, and removed backends would leave old series.
 
-**Private registry.** Metrics are registered in a registry owned by the server, not the global one, so tests can build many routers without "duplicate registration" panics.
+**Private registry.** The server owns the registry for its metrics. It does not use the global registry. Thus, tests can make many routers without "duplicate registration" panics.
 
-The `backend` label holds pod addresses. Its cardinality is the number of pods, which is small and bounded.
+The `backend` label contains pod addresses. The number of values is equal to the number of pods, which is small.
 
 ## 9. Configuration
 
-Env vars (flags override, see `router -h`):
+The router reads environment variables. Flags override them (see `router -h`).
 
 | Env | Flag | Default | Meaning |
 |---|---|---|---|
-| `LISTEN_ADDR` | `-listen` | `:8000` | API, `/metrics`, `/healthz`, `/internal/load`. |
-| `BACKENDS` | `-backends` | | Static list `http://a:8080,http://b:8080`. |
-| `BACKEND_DNS` | `-backend-dns` | | `host:port` of a headless Service. Set exactly one of the two. |
+| `LISTEN_ADDR` | `-listen` | `:8000` | The address for the API, `/metrics`, `/healthz` and `/internal/load`. |
+| `BACKENDS` | `-backends` | | A static list: `http://a:8080,http://b:8080`. |
+| `BACKEND_DNS` | `-backend-dns` | | The `host:port` of a headless Service. Set only one of `BACKENDS` and `BACKEND_DNS`. |
 | `DNS_REFRESH_INTERVAL` | `-dns-interval` | `2s` | |
-| `ROUTING_POLICY` | `-policy` | `least-outstanding` | `round-robin`, `least-outstanding`, `prefix-hash`. |
-| `MAX_INFLIGHT_PER_BACKEND` | `-max-inflight` | `4` | Match llama-server `--parallel`. |
+| `ROUTING_POLICY` | `-policy` | `least-outstanding` | `round-robin`, `least-outstanding` or `prefix-hash`. |
+| `MAX_INFLIGHT_PER_BACKEND` | `-max-inflight` | `4` | Make it equal to `--parallel` of llama-server. |
 | `MAX_QUEUE_PER_BACKEND` | `-max-queue` | `16` | |
-| `RETRY_AFTER` | `-retry-after` | `1s` | `Retry-After` on 429. |
-| `COLD_START_TIMEOUT` | `-cold-start-timeout` | `180s` | Also accepts plain seconds (`180`). |
+| `RETRY_AFTER` | `-retry-after` | `1s` | The `Retry-After` value on 429. |
+| `COLD_START_TIMEOUT` | `-cold-start-timeout` | `180s` | Also accepts seconds as a number (`180`). |
 | `HEALTH_CHECK_INTERVAL` | `-health-interval` | `1s` | |
 | `HEALTH_CHECK_TIMEOUT` | `-health-timeout` | `1s` | |
 | `MAX_RETRIES` | `-max-retries` | `2` | |
 | `PREFIX_HASH_KEY_BYTES` | `-prefix-bytes` | `512` | |
-| `PREFIX_HASH_LOAD_FACTOR` | `-load-factor` | `1.25` | c of bounded loads. |
-| `SHUTDOWN_TIMEOUT` | `-shutdown-timeout` | `30s` | Grace period on SIGTERM. Set the pod's `terminationGracePeriodSeconds` higher. |
+| `PREFIX_HASH_LOAD_FACTOR` | `-load-factor` | `1.25` | The value c of bounded loads. |
+| `SHUTDOWN_TIMEOUT` | `-shutdown-timeout` | `30s` | The grace period on SIGTERM. Set the `terminationGracePeriodSeconds` of the pod to a higher value. |
 
-Durations accept Go syntax (`500ms`, `3m`). Bad values stop the router at startup instead of falling back silently.
+Durations use Go syntax (`500ms`, `3m`). If a value is incorrect, the router stops at startup. It does not use a default value without a message.
 
-**Graceful shutdown.** On SIGTERM the server stops accepting connections and waits up to `SHUTDOWN_TIMEOUT` for running requests, including streams, to finish.
+**Graceful shutdown.** On SIGTERM, the server stops accepting connections. It waits for the running requests, including streams, for a maximum of `SHUTDOWN_TIMEOUT`. Discovery and health checks continue during this time, so a retry uses a correct backend set.
 
-**Server timeouts.** `ReadHeaderTimeout` is 10s (protects against slow-header clients). There is no `WriteTimeout` and no backend `ResponseHeaderTimeout`, because a non-streamed completion sends its headers only when generation ends, which can take minutes. The client's context bounds each request instead. The transport keeps up to 128 idle connections per backend; Go's default of 2 would open a new TCP connection for most requests under load.
+**Timeouts.**
 
-## 10. Alternatives considered
+- `ReadHeaderTimeout` is 10s. It gives protection against clients that send headers slowly.
+- There is no `WriteTimeout` and no backend `ResponseHeaderTimeout`. A non-streamed completion sends its headers only at the end of generation, which can take minutes. The context of the client limits each request.
+- The transport keeps a maximum of 128 idle connections for each backend. With the Go default of 2, the router opens a new TCP connection for most requests at high load.
 
-**Envoy.** Envoy has least-request balancing, ring-hash and Maglev consistent hashing, retries with `retry_on: connect-failure,reset` (only before the response starts), outlier detection, circuit breakers with `max_pending_requests` (which return 503), and DNS discovery with `STRICT_DNS`. It is the right choice for most production systems. We build our own here because:
-- Scale-from-zero needs requests to be *held* while there are zero endpoints, and a load signal that includes those held requests. Envoy fails fast when a cluster has no healthy hosts and does not export "requests waiting for an endpoint" in a form the scaler can read.
-- The scaler needs a small, exact JSON (`queued`, `inflight`, `waiting_for_backend`). With Envoy we would scrape and combine several stats.
-- Prefix-hash needs a key derived from the JSON body (messages up to the first user turn). Envoy hashes on headers, cookies or source IP; using the body needs a Lua or Wasm filter.
-- Bounded loads exist in Envoy (`hash_balance_factor`) and HAProxy (`hash-balance-factor`), so that part alone would not justify a custom router.
-- This is a learning project. Each behaviour above is a few dozen lines that we can test and explain.
+## 10. Alternatives
 
-**nginx.** `proxy_buffering off` streams SSE, `hash $key consistent` gives consistent hashing, and `proxy_next_upstream` retries before the response starts. It lacks per-upstream bounded FIFO queues (that is nginx Plus), active health checks (Plus), DNS re-resolution of upstreams in the free version, a bounded-load hash and, again, a cold-start hold with a load endpoint.
+**Envoy.** Envoy has least-request balancing, ring-hash and Maglev hashing, and `hash_balance_factor` (bounded loads). It also has retries before the response starts, outlier detection, circuit breakers and `STRICT_DNS` discovery. For most production systems, Envoy is the correct choice. We use our own router here for these reasons:
 
-**Gateway API Inference Extension / KServe / vLLM router.** These are LLM-aware routers on top of Envoy, with KV-cache-aware and queue-aware scheduling. They are the "real world" version of this router. They need an Envoy-based gateway and CRDs, which is too heavy for this project, and they hide the design decisions we want to make and measure ourselves.
+- Scale from zero needs the router to *hold* requests while there are zero endpoints. It also needs a load signal that includes these held requests. Envoy fails immediately when a cluster has no healthy hosts. It does not give a count of "requests that wait for an endpoint" in a form that the scaler can read.
+- The scaler needs a small, exact JSON (`queued`, `inflight`, `waiting_for_backend`). With Envoy, the scaler must scrape and combine many stats.
+- Prefix-hash needs a key from the JSON body (the messages up to the first user turn). Envoy hashes on headers, cookies or source IP. A key from the body needs a Lua or Wasm filter.
+- This is a learning project. Each function in this document is a small amount of code that we can test and explain.
 
-**`httputil.ReverseProxy` instead of our own forward loop.** It streams SSE correctly (it flushes at once for `text/event-stream`). Retries could be added with a retrying `RoundTripper` under it, since a transport only sees errors before the response headers. But the per-backend slot must be held until the last body byte is copied, the backend must be chosen per attempt, and we want the time of the first body byte. With `ReverseProxy` that logic would be split across a transport, a body wrapper and `ModifyResponse`. Our forward loop is about 80 lines, and the point of no return (`WriteHeader`) is one visible line.
+**nginx.** nginx has `proxy_buffering off` for SSE, `hash $key consistent` for consistent hashing and `proxy_next_upstream` for retries before the response starts. The free version does not have these functions:
 
-**client-go watch on EndpointSlices instead of DNS polling.** Faster updates and readiness information, but it needs RBAC, a client-go dependency, and more code. DNS of a headless Service already lists only ready pods, and 2s is fast enough.
+- Per-upstream FIFO queues with a limit (nginx Plus only).
+- Active health checks (nginx Plus only).
+- DNS resolution of upstreams at an interval.
+- A bounded-load hash.
+- A cold-start hold with a load endpoint.
 
-**Shared state between router replicas (for example in Redis).** That would give a global view of load for least-outstanding and bounded loads. It adds a dependency and a network call per request. Local views are good enough: each replica balances its own share, and the hash ring is the same in every replica.
+**Gateway API Inference Extension, KServe, vLLM router.** These are LLM routers on Envoy. They have KV-cache-aware and queue-aware scheduling. They are the production version of this router. They need an Envoy gateway and CRDs, which is too much for this project. Also, they hide the design decisions that we want to make and measure.
 
-## 11. Testing
+**`httputil.ReverseProxy`.** It streams SSE correctly, because it flushes immediately for `text/event-stream`. A retry `RoundTripper` below it can do retries, because a transport sees only the errors before the response headers. But the router must also do these things:
 
-- Unit tests per package: config parsing, DNS discovery (fake resolver: add, remove, NXDOMAIN, transient errors), health transitions and passive ejection, limiter (bounds, FIFO order, cancellation, a cancel-vs-grant race stress test), every policy (distribution, stickiness across replicas, the load bound, spill-over, minimal remapping on scale up and down), request-key extraction.
-- Proxy tests with `httptest` backends: no buffering (the test lets the backend produce one event at a time and reads it before allowing the next), cancellation reaches the backend, retries on 503 and connection refused with the body resent intact, no retry on 400, no retry after streaming started, 429 with `Retry-After`, spill-over, cold-start hold and timeout, `/internal/load` values.
-- Integration test (`router/integration`): the real router handler over three `fakellm` backends with concurrent streaming load, a backend killed mid-run, queue overflow and a scale-from-zero hold.
-- Everything runs with `go test -race ./...`.
+- Keep the backend slot until it copies the last byte of the body.
+- Select the backend for each attempt.
+- Record the time of the first body byte.
+
+With `ReverseProxy`, this logic goes into a transport, a body wrapper and `ModifyResponse`. Our forward loop has approximately 80 lines, and the point of no return (`WriteHeader`) is one line.
+
+**A client-go watch on EndpointSlices.** A watch gives faster updates and readiness data. But it needs RBAC, a client-go dependency and more code. The DNS of a headless Service contains only ready pods, and 2s is sufficiently fast.
+
+**Shared state between router replicas (for example, in Redis).** Shared state gives a global view of the load for least-outstanding and bounded loads. But it adds a dependency and a network call for each request. A local view is sufficient: each replica balances its own share, and the hash ring is the same in all replicas.
+
+## 11. Tests
+
+| Level | What the tests examine |
+|---|---|
+| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation and a stress test of cancel against grant. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
+| Proxy tests (`httptest` backends) | No buffering: the backend makes one event at a time, and the test reads each event before it lets the backend make the next. Cancellation gets to the backend. Retries on 503 and on connection refused, with the same body. No retry on 400. No retry after the stream starts. 429 with `Retry-After`. The move to a different backend when a queue is full. Cold-start hold and timeout. `/internal/load` values. |
+| Integration test (`router/integration`) | The real router handler and three `fakellm` backends. Concurrent streams. A backend that stops during the run. Queue overflow. A hold during scale from zero. Client cancellation. |
+
+All tests run with `go test -race ./...`.
