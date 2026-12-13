@@ -78,19 +78,23 @@ The free-trial account allows a maximum of 8 vCPUs at the same time (refer to "F
 
 An e2-standard-2 has 2 vCPUs and 8 GB. The 2 vCPUs are one physical core with 2 hyperthreads.
 
+We measured these values with `kubectl describe node` on a llama node (GKE 1.36.6, 2026-12-13):
+
 | Item | CPU |
 |---|---|
-| Allocatable CPU of an e2-standard-2 (GKE reserves approximately 0.07) | 1.93 |
-| GKE DaemonSets on each node: kube-proxy (0.1), logging agent (approximately 0.1), metrics agent, CSI driver, ip-masq-agent | approximately 0.25 (an estimate) |
-| Free for the llama-server pod | approximately 1.68 |
-| **llama-server pod: `requests = limits = 1250m`** | **1.25** |
-| Margin | approximately 0.43 |
+| Allocatable CPU of an e2-standard-2 (GKE reserves 0.07) | 1.930 |
+| GKE DaemonSets on each llama node: kube-proxy 0.100, fluentbit-gke 0.105, node-local-dns 0.030, filestore-node 0.025, gke-metrics-agent 0.021, pdcsi-node 0.015, gmp collector 0.005 | 0.301 |
+| Free for the llama-server pod | 1.629 |
+| **llama-server pod: `requests = limits = 1250m`** | **1.250** |
+| Margin | 0.379 |
+
+Our first estimate for the DaemonSets was 0.25 CPU. The measured value is 0.30. The 1.25-CPU pod still fits. We did not increase it: one compute thread cannot use more than one CPU.
 
 We selected one pod for each node, with 1.25 CPU and `LLAMA_ARG_THREADS=1`. The reasons:
 
 - **One compute thread gets one full CPU.** The other 0.25 CPU is for the HTTP threads and the main loop of the server. Thus the CFS quota does not stop the compute thread.
 - **Threads must not be more than the CPU limit.** The llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
-- **The margin is large on purpose.** The DaemonSet requests are an estimate. If the real requests are larger than the free CPU, the pod stays Pending and a cold start never completes. After the first `make up`, run `kubectl describe node` on a llama node. If the margin is large, increase the pod CPU.
+- **The margin is large on purpose.** If the DaemonSet requests increase in a later GKE version, the pod must still fit. A pod that does not fit stays Pending, and a cold start never completes. After a GKE upgrade, run `kubectl describe node` on a llama node again.
 - **The local benchmarks use the same shape.** They run 3 servers with 1 thread each. Thus the GKE numbers and the local numbers compare directly.
 - **The scaling unit is simple.** One more replica is one more node. The cluster autoscaler adds a node when a llama-server pod is Pending. It removes the node when the pod stops.
 - **Guaranteed QoS.** `requests` equal `limits` for CPU and memory. The kubelet evicts this pod last.
@@ -179,10 +183,12 @@ The selected design:
 
 | Pool | Machine | Nodes | Taint | Runs |
 |---|---|---|---|---|
-| `system` | e2-standard-2 (2 vCPU, 8 GB) | 1, always on | none | GKE system pods, router, scaler, Prometheus |
+| `default-pool` (the system pool) | e2-standard-2 (2 vCPU, 8 GB) | 1, always on | none | GKE system pods, router, scaler, Prometheus |
 | `llama` | e2-standard-2 (2 vCPU, 8 GB) | autoscaled, 0 to `LLAMA_MAX_NODES` (3) | `workload=llama:NoSchedule` | only llama-server |
 
-Why e2-standard-2 and not e2-medium for the system pool: an e2-medium has approximately 0.94 allocatable CPU. The GKE system pods request approximately 0.7 CPU. With our 0.35 CPU, the total is more than the node can hold.
+`gcloud container clusters create` always names the first pool `default-pool`. This document calls it the system pool.
+
+Why e2-standard-2 and not e2-medium for the system pool: an e2-medium has approximately 0.94 allocatable CPU. On our system node, the GKE pods request 0.65 CPU, and our pods request 0.35 CPU (measured: 0.998 CPU in total). This is more than an e2-medium can hold.
 
 The taint keeps all other pods off the llama nodes. Thus the autoscaler can remove an llama node when its llama-server pod stops. A kube-dns pod on that node would prevent the removal.
 
@@ -254,7 +260,7 @@ These are approximate us-west1 list prices. Verify them on the GCP pricing pages
 | Item | On-demand | Spot |
 |---|---|---|
 | GKE cluster fee (zonal Standard) | 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster for each billing account. | same |
-| `system` node, e2-standard-2 | 0.067 USD/h | not used |
+| system node, e2-standard-2 | 0.067 USD/h | not used |
 | `llama` node, e2-standard-2 | 0.067 USD/h | approximately 0.02 USD/h (the price changes) |
 | 40 GB pd-balanced disk, for each node | 0.006 USD/h | same |
 | External IPv4 address, for each node | 0.005 USD/h | same |
@@ -271,7 +277,7 @@ These totals are the VM prices. Add approximately 0.01 USD/h for each node for i
 
 ### Spot VMs
 
-`make up SPOT=1` creates the `llama` pool with Spot VMs. The `system` pool always uses on-demand VMs.
+`make up SPOT=1` creates the `llama` pool with Spot VMs. The system pool always uses on-demand VMs.
 
 | Advantage | Disadvantage |
 |---|---|
@@ -370,7 +376,7 @@ The second run (`LOAD_PORT=28500 METRICS_PORT=29590`) passed:
 | Item | kind | GKE |
 |---|---|---|
 | CPU architecture | arm64 (Mac) | amd64 |
-| Nodes | One node for all pods | `system` pool and `llama` pool |
+| Nodes | One node for all pods | system pool (`default-pool`) and `llama` pool |
 | Scale from zero | The image is already on the node. Only the pod start and the model load. | The cluster autoscaler must add a node (approximately 1 minute), and the node must pull the image (approximately 10 to 20 s). |
 | llama-server CPU | 2 threads, limit 2, on Apple M-series cores | 1 thread, limit 1.25, on e2 vCPUs (slower cores) |
 | Scaler windows | Short (60 s to zero) | Code defaults (5 minutes to zero) |

@@ -649,7 +649,7 @@ The builder stage clones, compiles and deletes the source in one `RUN` step. Onl
 **Why.**
 
 - **The free trial allows 8 vCPUs.** The system node uses 2. Thus the llama pool has 6 vCPUs: 3 nodes of 2 vCPUs.
-- **The pod fits with a margin.** An e2-standard-2 has approximately 1.93 allocatable CPUs. The GKE DaemonSets request approximately 0.25 CPU (an estimate). Thus approximately 1.68 CPU is free, and the pod takes 1.25.
+- **The pod fits with a margin.** An e2-standard-2 has 1.93 allocatable CPUs. On GKE, the DaemonSets on a llama node requested 0.30 CPU (measured). Thus 1.63 CPU is free, and the pod takes 1.25.
 - **One compute thread gets one full CPU.** The other 0.25 CPU is for the HTTP threads. Thus the CFS quota does not stop the compute thread.
 - **Threads must not be more than the CPU limit.** llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
 - **The local benchmarks use the same shape** (3 servers with 1 thread each). Thus the GKE numbers and the local numbers compare directly.
@@ -699,7 +699,7 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 
 | Pool | Machine | Nodes | vCPUs | Taint | Runs |
 |---|---|---|---|---|---|
-| `system` | e2-standard-2 | 1, always on | 2 | none | GKE system pods, router, scaler, Prometheus |
+| `default-pool` (system) | e2-standard-2 | 1, always on | 2 | none | GKE system pods, router, scaler, Prometheus |
 | `llama` | e2-standard-2 | 0 to 3, autoscaled | 0 to 6 | `workload=llama:NoSchedule` | `llama-server` only |
 
 **Why.**
@@ -922,7 +922,7 @@ Scale-up needs demand above `4 × n` for 10 s. Scale-down needs demand at or bel
 Streams that started on it stop, and the client sees a reset, not a false `[DONE]`. Queued and new requests get a connection error, and the router retries them on a different backend and ejects the dead one immediately. In kind, we killed 1 of 3 pods under load, and 403 of 406 requests returned 200.
 
 **9. How did you size the CPU and the batching?**
-The free trial allows 8 vCPUs, so each llama node is an e2-standard-2 with approximately 1.93 allocatable CPUs. The DaemonSets use approximately 0.25. One pod of 1.25 CPU with 1 thread fits with a margin. Threads must not be more than the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
+The free trial allows 8 vCPUs, so each llama node is an e2-standard-2 with approximately 1.93 allocatable CPUs. The DaemonSets use 0.30 (measured on GKE). One pod of 1.25 CPU with 1 thread fits with a margin. Threads must not be more than the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
 
 **10. How do you know that your benchmark numbers are correct?**
 TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix. k6 uses an open arrival model, and each cell starts new servers and runs 3 times.

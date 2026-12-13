@@ -130,7 +130,7 @@ up: check-quota ## Create the GKE cluster (asks for confirmation; prints the cos
 	@echo "This creates in project $(PROJECT), zone $(ZONE):"
 	@echo "  1. GKE Standard zonal cluster '$(CLUSTER)'."
 	@echo "     Fee: 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster."
-	@echo "  2. Node pool 'system': 1 x $(SYSTEM_MACHINE), always on.  About 0.07 USD/h."
+	@echo "  2. Node pool 'default-pool' (system): 1 x $(SYSTEM_MACHINE), always on.  About 0.07 USD/h."
 	@echo "     It runs the GKE system pods, the router, the scaler and Prometheus."
 	@echo "  3. Node pool 'llama': $(LLAMA_MACHINE), autoscaled 0..$(LLAMA_MAX_NODES)$(if $(SPOT_FLAG), (Spot; not verified on a free trial),)."
 	@echo "     About $(if $(SPOT_FLAG),0.02,0.07) USD/h for each node. It has 0 nodes when no llama-server pod runs."
