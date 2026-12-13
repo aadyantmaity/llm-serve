@@ -191,7 +191,7 @@ make down
 
 `make push` builds only the images that changed. `make deploy` uses the tag of each image: the last commit that changed its files.
 
-For one unattended benchmark run that always ends with `make down`, run `make bench-gke`.
+For one unattended benchmark run that always ends with `make down`, run `make bench-gke`. To stop it early, run `make bench-stop`. The current cell completes, the other cells are skipped, and `make down` runs. To test the flow without a cluster, run `echo y | DRY_RUN=1 bench/gke/run_all.sh`.
 
 ## Results
 

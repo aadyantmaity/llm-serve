@@ -371,6 +371,24 @@ The Middle-plan defaults of `make bench-gke`:
 
 With 60 s cells and 1 or 2 repetitions, the results have fewer requests and no good measure of the spread. Use them for a quick comparison, not as final numbers.
 
+**Stop a run early.** Run `make bench-stop`. It creates the file `bench/STOP`. Then:
+
+1. The cell that runs now completes and writes its row.
+2. Each runner skips its remaining cells. It writes the line "STOP file found: skipping N remaining cells".
+3. `make bench-gke` skips the remaining suites.
+4. The plots use the rows that exist.
+5. The trap runs `make down` and the cleanup listing, as always.
+
+`make bench-gke` deletes an old `bench/STOP` file at the start and writes a warning. Thus an old file cannot stop a new run. Git ignores the file.
+
+**Watch a run.** Run `make bench-gke` in the background and read its output. Each cell writes one line when it starts. Each k6 Job writes a progress line each 30 s. No step waits for more than a few seconds without a check.
+
+**Test without a cluster.** `DRY_RUN=1` makes no cloud calls and no cluster calls. The script prints the `make`, `gcloud` and `kubectl` commands and the cells of each suite. `DRY_CELL_S` sets the time for each cell. Use it to test the flow and the stop file:
+
+```sh
+echo y | DRY_RUN=1 DRY_CELL_S=1 bench/gke/run_all.sh
+```
+
 Two more options that we did not do:
 
 | Option | Effect | Why not now |
