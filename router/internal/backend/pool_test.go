@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -148,5 +149,39 @@ func TestRemovedBackendStopsBeingHealthy(t *testing.T) {
 	p.Update(nil)
 	if p.IsHealthy(b) || len(p.Healthy()) != 0 {
 		t.Fatal("removed backend is still routable")
+	}
+}
+
+func TestEjectionWakesQueuedRequests(t *testing.T) {
+	var up atomic.Bool
+	up.Store(true)
+	srv := healthServer(t, &up)
+	p := NewPool(t.Context(), HealthConfig{Interval: time.Hour, Timeout: time.Second}, Limits{MaxInflight: 1, MaxQueue: 4})
+	p.Update([]string{srv.URL})
+	eventually(t, "healthy", func() bool { return len(p.Healthy()) == 1 })
+	b := p.Healthy()[0]
+	b.Acquire(context.Background())
+
+	got := make(chan error, 1)
+	go func() { got <- b.Acquire(context.Background()) }()
+	eventually(t, "queued", func() bool { return b.Queued() == 1 })
+
+	p.MarkFailed(b)
+	if err := <-got; !errors.Is(err, ErrBackendGone) {
+		t.Fatalf("queued request got %v, want ErrBackendGone", err)
+	}
+	b.Release()
+
+	// Removal by discovery has the same effect.
+	p2 := NewPool(t.Context(), HealthConfig{Interval: time.Hour, Timeout: time.Second}, Limits{MaxInflight: 1, MaxQueue: 4})
+	p2.Update([]string{srv.URL})
+	eventually(t, "healthy", func() bool { return len(p2.Healthy()) == 1 })
+	b2 := p2.Healthy()[0]
+	b2.Acquire(context.Background())
+	go func() { got <- b2.Acquire(context.Background()) }()
+	eventually(t, "queued", func() bool { return b2.Queued() == 1 })
+	p2.Update(nil)
+	if err := <-got; !errors.Is(err, ErrBackendGone) {
+		t.Fatalf("queued request got %v after removal, want ErrBackendGone", err)
 	}
 }

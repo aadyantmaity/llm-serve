@@ -85,6 +85,8 @@ func (p *Pool) Update(addrs []string) {
 			slog.Error("ignoring bad backend address", "addr", a, "err", err)
 			continue
 		}
+		// Unhealthy until the first good probe: refuse queueing too.
+		b.limiter.Close()
 		ctx, cancel := context.WithCancel(p.ctx)
 		b.stopHealth = cancel
 		p.backends[a] = b
@@ -94,6 +96,8 @@ func (p *Pool) Update(addrs []string) {
 	for a, b := range p.backends {
 		if !want[a] {
 			b.stopHealth()
+			// Queued requests on a removed backend are routed again.
+			b.limiter.Close()
 			delete(p.backends, a)
 			if b.healthy {
 				p.notifyLocked()
@@ -230,8 +234,19 @@ func (p *Pool) recordProbe(b *Backend, ok bool) {
 	}
 }
 
+// setHealthyLocked changes the health of b. The limiter opens or closes in
+// the same critical section, so the routing set and the limiter state
+// never disagree. A request can still hold an old Healthy() snapshot; its
+// Acquire then gets ErrBackendGone and it routes again. (Lock order:
+// Pool.mu, then Limiter.mu. The limiter never takes Pool.mu.)
 func (p *Pool) setHealthyLocked(b *Backend, healthy bool) {
 	b.healthy = healthy
+	if healthy {
+		b.limiter.Open()
+	} else {
+		// Wake the queued requests so they can go to a healthy backend.
+		b.limiter.Close()
+	}
 	p.notifyLocked()
 }
 

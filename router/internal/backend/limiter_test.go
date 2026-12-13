@@ -113,3 +113,83 @@ func TestLimiterCancelRace(t *testing.T) {
 		t.Fatalf("after all done: inflight=%d queued=%d", l.Inflight(), l.Queued())
 	}
 }
+
+func TestLimiterCloseWakesWaiters(t *testing.T) {
+	l := NewLimiter(1, 5)
+	ctx := context.Background()
+	l.Acquire(ctx) // the running request
+
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() { errs <- l.Acquire(ctx) }()
+	}
+	eventually(t, "3 queued", func() bool { return l.Queued() == 3 })
+
+	l.Close()
+	for i := 0; i < 3; i++ {
+		if err := <-errs; !errors.Is(err, ErrBackendGone) {
+			t.Fatalf("waiter got %v, want ErrBackendGone", err)
+		}
+	}
+	if l.Inflight() != 1 || l.Queued() != 0 {
+		t.Fatalf("inflight=%d queued=%d, want the running request untouched", l.Inflight(), l.Queued())
+	}
+	if err := l.Acquire(ctx); !errors.Is(err, ErrBackendGone) {
+		t.Fatalf("Acquire on a closed limiter = %v", err)
+	}
+	l.Release() // the running request finishes normally
+	l.Open()
+	if err := l.Acquire(ctx); err != nil {
+		t.Fatalf("Acquire after Open = %v", err)
+	}
+	l.Release()
+	if l.Inflight() != 0 {
+		t.Fatalf("inflight = %d", l.Inflight())
+	}
+}
+
+// TestLimiterCloseRace runs Close/Open, Release and cancellations at the
+// same time. Every slot must come back: a waiter woken by Release owns a
+// slot, a waiter woken by Close owns none, and a waiter whose context ends
+// at the same moment must tell the two apart.
+func TestLimiterCloseRace(t *testing.T) {
+	l := NewLimiter(2, 50)
+	stop := make(chan struct{})
+	var toggler sync.WaitGroup
+	toggler.Add(1)
+	go func() {
+		defer toggler.Done()
+		for {
+			select {
+			case <-stop:
+				l.Open()
+				return
+			default:
+			}
+			l.Close()
+			time.Sleep(20 * time.Microsecond)
+			l.Open()
+			time.Sleep(20 * time.Microsecond)
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 400; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7)*50*time.Microsecond)
+			defer cancel()
+			if l.Acquire(ctx) == nil {
+				time.Sleep(30 * time.Microsecond)
+				l.Release()
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	toggler.Wait()
+	if l.Inflight() != 0 || l.Queued() != 0 {
+		t.Fatalf("after all done: inflight=%d queued=%d", l.Inflight(), l.Queued())
+	}
+}

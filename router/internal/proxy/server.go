@@ -224,7 +224,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 	var last *errUpstream
 	lastBackend := "none"
 
-	for attempt := 0; attempt <= s.opts.MaxRetries; attempt++ {
+	attempts := 0 // attempts that reached a backend and failed
+	for attempts <= s.opts.MaxRetries {
 		healthy := s.pool.Healthy()
 		if len(healthy) == 0 {
 			// Cold start: no backend at all (scaled to zero, or all
@@ -249,12 +250,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 			}
 			break // every healthy backend failed already
 		}
-		if last != nil {
-			s.metrics.Retries.WithLabelValues(last.reason).Inc()
-			slog.Info("retrying on another backend", "after", last.reason, "attempt", attempt+1)
-		}
 
 		b, err := s.acquire(ctx, candidates, info.Key)
+		if errors.Is(err, backend.ErrBackendGone) {
+			// The backend left the routing set (ejected, unhealthy or
+			// removed by discovery) while this request waited in its
+			// queue. Nothing was sent, so route it again: through the
+			// policy to a healthy backend, or into the cold-start hold
+			// if none is left. This is not a failed attempt. It cannot
+			// loop without end: each pass needs a backend to leave the
+			// routing set again.
+			s.metrics.Rerouted.Inc()
+			continue
+		}
 		if errors.Is(err, backend.ErrQueueFull) {
 			s.metrics.Rejected.WithLabelValues("queue_full").Inc()
 			s.writeTooBusy(w)
@@ -262,6 +270,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 		}
 		if err != nil {
 			return outcome{status: 499, backend: "none"} // client went away while queued
+		}
+		if last != nil {
+			s.metrics.Retries.WithLabelValues(last.reason).Inc()
+			slog.Info("retrying on another backend", "after", last.reason, "attempt", attempts+1)
 		}
 		res := s.forward(w, r, body, b, info.Stream)
 		b.Release()
@@ -289,6 +301,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 		}
 		tried = append(tried, b)
 		lastBackend = b.Addr
+		attempts++
 	}
 
 	if last != nil && last.reason == "status_503" {
@@ -333,6 +346,9 @@ func (s *Server) acquire(ctx context.Context, candidates []*backend.Backend, key
 	start := time.Now()
 	b := s.policy.Pick(candidates, key)
 	err := b.Acquire(ctx)
+	// ErrBackendGone (the backend left the routing set before or while
+	// the request waited) goes back to serve, which routes the request
+	// again through the policy. ErrQueueFull overflows to the others.
 	if errors.Is(err, backend.ErrQueueFull) {
 		others := make([]*backend.Backend, 0, len(candidates))
 		for _, c := range candidates {
@@ -341,6 +357,8 @@ func (s *Server) acquire(ctx context.Context, candidates []*backend.Backend, key
 			}
 		}
 		slices.SortStableFunc(others, func(x, y *backend.Backend) int { return x.Load() - y.Load() })
+		// Stop at the first backend that does not say "full". If it says
+		// ErrBackendGone, serve routes the request again.
 		for _, o := range others {
 			if err = o.Acquire(ctx); !errors.Is(err, backend.ErrQueueFull) {
 				b = o
