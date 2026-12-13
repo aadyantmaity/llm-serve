@@ -59,7 +59,7 @@ COMPOSE      := docker compose -f deploy/compose/compose.yaml $(if $(filter 1,$(
 .PHONY: help test llama-base images compose-up compose-down k8s-validate \
         kind-up kind-load kind-deploy kind-down \
         up check-quota down registry push deploy \
-        k6-gke
+        k6-gke bench-gke
 
 help: ## Show the targets
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -240,3 +240,6 @@ k6-gke: ## Run the bench k6 script as a Job in the cluster; prints the JSON summ
 	@# The time limit includes the k6 drain time (GRACEFUL_S, max 120 s).
 	-$(K6) wait --for=condition=complete job/k6 --timeout=$$(( $(K6_DURATION_S) + 300 ))s
 	$(K6) logs job/k6
+
+bench-gke: ## Unattended GKE benchmark run; always ends with make down (SUITES=...)
+	bench/gke/run_all.sh

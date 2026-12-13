@@ -6,7 +6,7 @@
 #              node, and the node must pull the llama-server image.
 #   warm_node  0 replicas, but the llama node from the run before still
 #              exists and has the image.
-# Each cold_node run is followed by one warm_node run.
+# Each cold_node run is followed by one warm_node run (KINDS selects them).
 #
 # The scaler must run (it does 0 -> 1). The request goes through a
 # port-forward to the router; for one request that adds only milliseconds.
@@ -17,6 +17,7 @@
 source "$(dirname "$0")/lib.sh"
 
 RUNS=${RUNS:-3}
+KINDS=${KINDS:-"cold_node warm_node"}   # KINDS=warm_node: only the warm-node runs
 ZONE=${ZONE:-us-west1-a}
 CLUSTER=${CLUSTER:-llm-serve}
 CSV=${CSV:-$RESULTS/coldstart.csv}
@@ -68,45 +69,30 @@ one_run() {
   k get pod "$pod" -o json >"$OUT/run$run-$kind.pod.json"
   kubectl --context "$CTX" get node "$node" -o json >"$OUT/run$run-$kind.node.json"
   k get events --field-selector involvedObject.name="$pod" -o json >"$OUT/run$run-$kind.events.json"
-  "$PY" - "$OUT/run$run-$kind" "$t0" "${spec_t:-}" "$run" "$kind" "$code" "$ttfb" "$total" "$node" >>"$CSV" <<'EOF'
-import json, sys, datetime as dt, re
-pre, t0, spec_t, run, kind, code, ttfb, total, node = sys.argv[1:]
-t0 = int(t0) / 1000
-ts = lambda s: dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
-rel = lambda t: "" if t is None else f"{t - t0:.1f}"
-pod = json.load(open(pre + ".pod.json")); nd = json.load(open(pre + ".node.json"))
-ev = json.load(open(pre + ".events.json"))["items"]
-cond = {c["type"]: ts(c["lastTransitionTime"]) for c in pod["status"]["conditions"]}
-ncond = {c["type"]: ts(c["lastTransitionTime"]) for c in nd["status"]["conditions"]}
-node_created = ts(nd["metadata"]["creationTimestamp"])
-started = pod["status"]["containerStatuses"][0]["state"].get("running", {}).get("startedAt")
-pull = ""
-for e in ev:
-    m = re.search(r"Successfully pulled image .* in ([0-9.]+)(ms|s)", e.get("message", ""))
-    if m:
-        pull = float(m.group(1)) / (1000 if m.group(2) == "ms" else 1)
-    elif "already present on machine" in e.get("message", ""):
-        pull = 0.0
-# A node created before the request (warm_node) gets an empty value.
-nc = node_created if node_created >= t0 - 1 else None
-nr = ncond.get("Ready") if nc else None
-print(",".join(str(x) for x in [
-    run, kind, dt.datetime.fromtimestamp(t0, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    ttfb, total, code, "" if not spec_t else f"{int(spec_t)/1000 - t0:.1f}",
-    rel(nc), rel(nr), rel(cond.get("PodScheduled")),
-    "" if pull == "" else f"{pull:.1f}", rel(ts(started)) if started else "", rel(cond.get("Ready")), node]))
-EOF
+  "$PY" "$GKE_DIR/coldstart_row.py" "$OUT/run$run-$kind" "$t0" "${spec_t:-}" "$run" "$kind" \
+    "$code" "$ttfb" "$total" "$node" >>"$CSV"
   log "run $run $kind: http=$code ttfb=${ttfb}s"
   tail -1 "$CSV" >&2
 }
 
 for run in $(seq 1 "$RUNS"); do
-  log "run $run: 0 replicas and 0 llama nodes"
-  wait_zero_replicas
-  remove_llama_nodes
-  one_run "$run" cold_node
-  log "run $run: 0 replicas, warm node"
-  wait_zero_replicas
-  if [[ $(llama_nodes) -ge 1 ]]; then one_run "$run" warm_node; else log "the node is already gone: no warm run"; fi
+  for kind in $KINDS; do
+    if [[ $kind == cold_node ]]; then
+      log "run $run: 0 replicas and 0 llama nodes"
+      wait_zero_replicas
+      remove_llama_nodes
+      one_run "$run" cold_node
+    else
+      # A warm node needs a llama node with the image: start one pod first.
+      if [[ $(llama_nodes) == 0 ]]; then
+        log "run $run: no llama node; starting one pod to get a warm node"
+        k scale deploy/llama-server --replicas=1 >/dev/null
+        k wait --for=condition=Ready pod -l app=llama-server --timeout=600s >/dev/null
+      fi
+      log "run $run: 0 replicas, warm node"
+      wait_zero_replicas
+      if [[ $(llama_nodes) -ge 1 ]]; then one_run "$run" warm_node; else log "the node is already gone: no warm run"; fi
+    fi
+  done
 done
 log "wrote $CSV"

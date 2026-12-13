@@ -27,7 +27,9 @@ ensure_pf
 [[ $(k get deploy scaler -o jsonpath='{.status.readyReplicas}') == 1 ]] || { log "the scaler must run"; exit 1; }
 
 samples=$OUT/samples.tsv
-( while :; do
+first=$OUT/first
+( saved=0
+  while :; do
     t=$(now_ms)
     spec=$(k get deploy llama-server -o jsonpath='{.spec.replicas}' 2>/dev/null)
     ready=$(k get deploy llama-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
@@ -35,6 +37,14 @@ samples=$OUT/samples.tsv
     ensure_pf >/dev/null 2>&1 || true
     load=$(curl -fs -m 1 "$ROUTER/internal/load" || echo '{}')
     printf '%s\t%s\t%s\t%s\t%s\n' "$t" "${spec:-}" "${ready:-0}" "$nodes" "$load" >>"$samples"
+    # Save the first pod, its node and its events: the from-zero cold start.
+    if (( saved == 0 && ${ready:-0} >= 1 )); then
+      pod=$(k get pods -l app=llama-server -o jsonpath='{.items[0].metadata.name}')
+      k get pod "$pod" -o json >"$first.pod.json"
+      kubectl --context "$CTX" get node "$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')" -o json >"$first.node.json"
+      k get events --field-selector involvedObject.name="$pod" -o json >"$first.events.json"
+      saved=1
+    fi
     sleep 2
   done ) &
 sampler=$!
@@ -46,4 +56,19 @@ sleep "$POST_S"
 kill "$sampler" 2>/dev/null || true
 k logs deploy/scaler --since=1h >"$OUT/scaler.log" 2>&1 || true
 "$PY" "$GKE_DIR/autoscale.py" "$samples" "$OUT/k6.raw.csv.gz" "$CSV"
+
+# The from-zero cold start of this run, as one row of coldstart.csv
+# (kind autoscale_first). t = 0 is the first sample (the load starts). The
+# first byte is the end of the first successful request minus its
+# http_req_receiving time (k6 sample times are request end times).
+COLD_CSV=${COLD_CSV:-$RESULTS/coldstart.csv}
+if [[ -f $first.pod.json ]]; then
+  [[ -f $COLD_CSV ]] || echo "run,kind,start_utc,ttfb_s,total_s,http_code,scaler_decision_s,node_created_s,node_ready_s,pod_scheduled_s,image_pull_s,container_started_s,pod_ready_s,node_name" >"$COLD_CSV"
+  t0=$(head -1 "$samples" | cut -f1)
+  spec_t=$(awk -F'\t' '$2>=1 {print $1; exit}' "$samples")
+  fb=$("$PY" "$GKE_DIR/first_byte.py" "$OUT/k6.raw.csv.gz" "$t0")
+  node=$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1]))['metadata']['name'])" "$first.node.json")
+  "$PY" "$GKE_DIR/coldstart_row.py" "$first" "$t0" "$spec_t" 1 autoscale_first 200 "$fb" "" "$node" >>"$COLD_CSV"
+  log "from-zero cold start (autoscale_first): $(tail -1 "$COLD_CSV")"
+fi
 log "wrote $CSV"
