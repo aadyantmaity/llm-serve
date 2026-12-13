@@ -18,7 +18,7 @@ var testHealth = backend.HealthConfig{Interval: 10 * time.Millisecond, Timeout: 
 // backend has passed a health probe (unless none can).
 func newTestServer(t *testing.T, addrs ...string) *Server {
 	t.Helper()
-	pool := backend.NewPool(t.Context(), testHealth)
+	pool := backend.NewPool(t.Context(), testHealth, backend.Limits{MaxInflight: 4, MaxQueue: 4})
 	pool.Update(addrs)
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
@@ -28,6 +28,7 @@ func newTestServer(t *testing.T, addrs ...string) *Server {
 		Policy:         &policy.RoundRobin{},
 		Metrics:        metrics.New(),
 		PrefixKeyBytes: 512,
+		RetryAfter:     time.Second,
 	})
 }
 

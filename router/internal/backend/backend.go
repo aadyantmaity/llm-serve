@@ -6,8 +6,17 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"sync/atomic"
 )
+
+// Limits sets the size of each backend's slots and wait queue.
+type Limits struct {
+	// MaxInflight is the number of requests sent to the backend at once.
+	// It should equal llama-server's --parallel: more would only wait
+	// inside llama-server, where the router cannot see or move them.
+	MaxInflight int
+	// MaxQueue is the number of requests that may wait for a slot.
+	MaxQueue int
+}
 
 // Backend is one llama-server replica.
 type Backend struct {
@@ -17,9 +26,7 @@ type Backend struct {
 	Addr string
 	URL  *url.URL
 
-	// outstanding counts requests this router has sent to the backend
-	// and that have not finished.
-	outstanding atomic.Int64
+	limiter *Limiter
 
 	// The fields below belong to the Pool and are guarded by Pool.mu.
 	healthy    bool
@@ -27,8 +34,8 @@ type Backend struct {
 	stopHealth context.CancelFunc // stops this backend's health loop
 }
 
-// New parses addr and returns a Backend.
-func New(addr string) (*Backend, error) {
+// New parses addr and returns a Backend with the given limits.
+func New(addr string, limits Limits) (*Backend, error) {
 	u, err := url.Parse(addr)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q: %w", addr, err)
@@ -36,17 +43,30 @@ func New(addr string) (*Backend, error) {
 	if u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("backend %q: want scheme://host:port", addr)
 	}
-	return &Backend{Addr: addr, URL: u}, nil
+	if limits.MaxInflight < 1 {
+		limits.MaxInflight = 1
+	}
+	return &Backend{Addr: addr, URL: u, limiter: NewLimiter(limits.MaxInflight, limits.MaxQueue)}, nil
 }
 
-// Load is the number of this router's requests outstanding on b. Routing
-// policies compare backends by it. It is a local view: with several router
-// replicas each one only sees its own requests, which is good enough to
-// spread load because every replica balances its own share.
-func (b *Backend) Load() int { return int(b.outstanding.Load()) }
+// Acquire waits for a slot on b. See Limiter.Acquire.
+func (b *Backend) Acquire(ctx context.Context) error { return b.limiter.Acquire(ctx) }
 
-// Begin and End bracket one request to b.
-func (b *Backend) Begin() { b.outstanding.Add(1) }
+// Release frees a slot taken by Acquire.
+func (b *Backend) Release() { b.limiter.Release() }
 
-// End marks the end of a request started with Begin.
-func (b *Backend) End() { b.outstanding.Add(-1) }
+// Inflight is the number of requests b is serving for this router.
+func (b *Backend) Inflight() int { return b.limiter.Inflight() }
+
+// Queued is the number of requests waiting for a slot on b.
+func (b *Backend) Queued() int { return b.limiter.Queued() }
+
+// Load is running plus queued requests. Routing policies compare backends
+// by it. It is a local view: with several router replicas each one sees
+// only its own requests, which is good enough because each replica
+// balances its own share.
+func (b *Backend) Load() int {
+	b.limiter.mu.Lock()
+	defer b.limiter.mu.Unlock()
+	return b.limiter.inflight + b.limiter.waiters.Len()
+}

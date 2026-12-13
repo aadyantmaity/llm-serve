@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+var testLimits = Limits{MaxInflight: 4, MaxQueue: 4}
+
 var fastHealth = HealthConfig{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond}
 
 func addrs(bs []*Backend) []string {
@@ -45,7 +47,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 }
 
 func TestPoolUpdateKeepsIdentity(t *testing.T) {
-	p := NewPool(t.Context(), fastHealth)
+	p := NewPool(t.Context(), fastHealth, testLimits)
 	p.Update([]string{"http://b:1", "http://a:1"})
 	if got := addrs(p.All()); len(got) != 2 || got[0] != "http://a:1" {
 		t.Fatalf("All = %q", got)
@@ -67,7 +69,7 @@ func TestPoolUpdateKeepsIdentity(t *testing.T) {
 func TestHealthTransitions(t *testing.T) {
 	var up atomic.Bool
 	srv := healthServer(t, &up)
-	p := NewPool(t.Context(), fastHealth)
+	p := NewPool(t.Context(), fastHealth, testLimits)
 	p.Update([]string{srv.URL})
 
 	// Starts unhealthy (model "loading").
@@ -91,7 +93,7 @@ func TestMarkFailedEjectsUntilNextGoodProbe(t *testing.T) {
 	up.Store(true)
 	srv := healthServer(t, &up)
 	// Slow probes, so the ejection is observable before the next probe.
-	p := NewPool(t.Context(), HealthConfig{Interval: 200 * time.Millisecond, Timeout: time.Second})
+	p := NewPool(t.Context(), HealthConfig{Interval: 200 * time.Millisecond, Timeout: time.Second}, testLimits)
 	p.Update([]string{srv.URL})
 	eventually(t, "healthy", func() bool { return len(p.Healthy()) == 1 })
 
@@ -106,7 +108,7 @@ func TestMarkFailedEjectsUntilNextGoodProbe(t *testing.T) {
 func TestWaitForHealthy(t *testing.T) {
 	var up atomic.Bool
 	srv := healthServer(t, &up)
-	p := NewPool(t.Context(), fastHealth)
+	p := NewPool(t.Context(), fastHealth, testLimits)
 
 	// No backends at all: times out.
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -139,7 +141,7 @@ func TestRemovedBackendStopsBeingHealthy(t *testing.T) {
 	var up atomic.Bool
 	up.Store(true)
 	srv := healthServer(t, &up)
-	p := NewPool(t.Context(), fastHealth)
+	p := NewPool(t.Context(), fastHealth, testLimits)
 	p.Update([]string{srv.URL})
 	eventually(t, "healthy", func() bool { return len(p.Healthy()) == 1 })
 	b := p.Healthy()[0]

@@ -3,12 +3,15 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -30,6 +33,8 @@ type Options struct {
 	Metrics *metrics.Metrics
 	// PrefixKeyBytes is the prompt prefix length used as routing key.
 	PrefixKeyBytes int
+	// RetryAfter is sent with 429 responses (rounded up to whole seconds).
+	RetryAfter time.Duration
 }
 
 // Server is the router's HTTP handler.
@@ -43,13 +48,28 @@ type Server struct {
 
 // NewServer returns a Server.
 func NewServer(opts Options) *Server {
-	return &Server{
+	s := &Server{
 		opts:      opts,
 		pool:      opts.Pool,
 		policy:    opts.Policy,
 		metrics:   opts.Metrics,
 		transport: NewTransport(),
 	}
+	s.metrics.RegisterBackendStats(s.backendStats)
+	return s
+}
+
+func (s *Server) backendStats() []metrics.BackendStat {
+	var out []metrics.BackendStat
+	for _, b := range s.pool.All() {
+		out = append(out, metrics.BackendStat{
+			Addr:     b.Addr,
+			Healthy:  s.pool.IsHealthy(b),
+			Inflight: b.Inflight(),
+			Queued:   b.Queued(),
+		})
+	}
+	return out
 }
 
 // NewTransport returns the HTTP transport used for backend requests.
@@ -137,9 +157,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 		writeError(w, http.StatusServiceUnavailable, "no healthy backends")
 		return http.StatusServiceUnavailable, "none", time.Time{}
 	}
-	b := s.policy.Pick(candidates, info.Key)
-	b.Begin()
-	defer b.End()
+	b, err := s.acquire(r.Context(), candidates, info.Key)
+	if errors.Is(err, backend.ErrQueueFull) {
+		s.metrics.Rejected.WithLabelValues("queue_full").Inc()
+		s.writeTooBusy(w)
+		return http.StatusTooManyRequests, "none", time.Time{}
+	}
+	if err != nil {
+		return 499, "none", time.Time{} // client went away while queued
+	}
+	defer b.Release()
 	res := s.forward(w, r, body, b)
 	if !res.committed {
 		slog.Warn("backend failed", "backend", b.Addr, "err", res.err)
@@ -151,6 +178,51 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 		return http.StatusBadGateway, b.Addr, time.Time{}
 	}
 	return res.status, b.Addr, res.firstByte
+}
+
+// acquire picks a backend with the routing policy and takes a slot on it,
+// waiting in its queue if needed.
+//
+// If the chosen backend's queue is full, the request spills over to the
+// other candidates, least loaded first. So 429 means "every backend is
+// full", never "this one backend is full while others are idle". This
+// matters for round-robin and prefix-hash, which do not always choose the
+// least loaded backend.
+func (s *Server) acquire(ctx context.Context, candidates []*backend.Backend, key string) (*backend.Backend, error) {
+	start := time.Now()
+	b := s.policy.Pick(candidates, key)
+	err := b.Acquire(ctx)
+	if errors.Is(err, backend.ErrQueueFull) {
+		others := make([]*backend.Backend, 0, len(candidates))
+		for _, c := range candidates {
+			if c != b {
+				others = append(others, c)
+			}
+		}
+		slices.SortStableFunc(others, func(x, y *backend.Backend) int { return x.Load() - y.Load() })
+		for _, o := range others {
+			if err = o.Acquire(ctx); !errors.Is(err, backend.ErrQueueFull) {
+				b = o
+				break
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.metrics.QueueWait.Observe(time.Since(start).Seconds())
+	return b, nil
+}
+
+// writeTooBusy answers 429 with a Retry-After header. A bounded queue
+// plus 429 is deliberate: an unbounded queue only turns overload into
+// ever-growing latency (requests time out on the client after waiting,
+// wasting the work), while a fast 429 tells the client to back off and
+// tells the autoscaler, through queue depth, that more replicas are needed.
+func (s *Server) writeTooBusy(w http.ResponseWriter) {
+	secs := int(math.Ceil(s.opts.RetryAfter.Seconds()))
+	w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
+	writeError(w, http.StatusTooManyRequests, "all backends are busy; retry later")
 }
 
 // writeError writes an error in the OpenAI error shape, so OpenAI client

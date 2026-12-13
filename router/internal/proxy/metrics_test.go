@@ -41,7 +41,7 @@ func TestMetricsRecorded(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	text, _ := io.ReadAll(resp.Body)
-	for _, name := range []string{"router_requests_total", "router_request_duration_seconds_bucket", "router_time_to_first_byte_seconds", "router_requests_in_progress"} {
+	for _, name := range []string{"router_requests_total", "router_request_duration_seconds_bucket", "router_time_to_first_byte_seconds", "router_requests_in_progress", "router_backend_queue_depth", "router_backend_inflight_requests", "router_backend_healthy", "router_queue_wait_seconds"} {
 		if !strings.Contains(string(text), name) {
 			t.Errorf("/metrics lacks %s", name)
 		}

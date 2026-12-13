@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -12,7 +13,7 @@ func backends(t *testing.T, n int) []*backend.Backend {
 	t.Helper()
 	var out []*backend.Backend
 	for i := 0; i < n; i++ {
-		b, err := backend.New(fmt.Sprintf("http://10.0.0.%d:8080", i+1))
+		b, err := backend.New(fmt.Sprintf("http://10.0.0.%d:8080", i+1), backend.Limits{MaxInflight: 1000})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -23,10 +24,10 @@ func backends(t *testing.T, n int) []*backend.Backend {
 
 func setLoad(b *backend.Backend, n int) {
 	for b.Load() < n {
-		b.Begin()
+		b.Acquire(context.Background())
 	}
 	for b.Load() > n {
-		b.End()
+		b.Release()
 	}
 }
 
@@ -115,7 +116,7 @@ func TestPrefixHashBoundedLoad(t *testing.T) {
 	total := 0
 	for i := 0; i < 200; i++ {
 		b := p.Pick(bs, "hot")
-		b.Begin()
+		b.Acquire(context.Background())
 		total++
 		limit := int(math.Ceil(c * float64(total) / float64(len(bs))))
 		for _, x := range bs {

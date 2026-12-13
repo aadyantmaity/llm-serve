@@ -50,6 +50,9 @@ func run() error {
 	pool := backend.NewPool(ctx, backend.HealthConfig{
 		Interval: cfg.HealthInterval,
 		Timeout:  cfg.HealthTimeout,
+	}, backend.Limits{
+		MaxInflight: cfg.MaxInflightPerBackend,
+		MaxQueue:    cfg.MaxQueuePerBackend,
 	})
 	go disc.Run(ctx, pool.Update)
 
@@ -62,6 +65,7 @@ func run() error {
 		Policy:         pol,
 		Metrics:        metrics.New(),
 		PrefixKeyBytes: cfg.PrefixHashKeyBytes,
+		RetryAfter:     cfg.RetryAfter,
 	}).Handler()
 
 	srv := &http.Server{

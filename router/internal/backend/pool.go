@@ -41,6 +41,7 @@ const failThreshold = 2
 type Pool struct {
 	ctx    context.Context // parent of the health loops
 	health HealthConfig
+	limits Limits
 	client *http.Client
 
 	mu       sync.Mutex
@@ -52,11 +53,13 @@ type Pool struct {
 	changed chan struct{}
 }
 
-// NewPool returns an empty pool. Health loops stop when ctx is cancelled.
-func NewPool(ctx context.Context, hc HealthConfig) *Pool {
+// NewPool returns an empty pool. New backends get the given limits.
+// Health loops stop when ctx is cancelled.
+func NewPool(ctx context.Context, hc HealthConfig, limits Limits) *Pool {
 	return &Pool{
 		ctx:      ctx,
 		health:   hc,
+		limits:   limits,
 		client:   &http.Client{Timeout: hc.Timeout},
 		backends: make(map[string]*Backend),
 		changed:  make(chan struct{}),
@@ -77,7 +80,7 @@ func (p *Pool) Update(addrs []string) {
 		if _, ok := p.backends[a]; ok {
 			continue
 		}
-		b, err := New(a)
+		b, err := New(a, p.limits)
 		if err != nil {
 			slog.Error("ignoring bad backend address", "addr", a, "err", err)
 			continue
