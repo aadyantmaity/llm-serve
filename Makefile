@@ -191,6 +191,7 @@ deploy: ## Deploy the gke overlay with the images of TAG
 # A port-forward from the laptop would be the bottleneck. The Job uses
 # bench/k6/llm.js and bench/workloads/*.json without changes.
 K6_CONTEXT    ?= $(GKE_CONTEXT)
+K6_TARGET     ?= http://router.llm-serve.svc.cluster.local:8000
 K6_WORKLOAD   ?= short
 K6_SCENARIO   ?= steady
 K6_RATE       ?= 1
@@ -205,7 +206,7 @@ k6-gke: ## Run the bench k6 script as a Job in the cluster; prints the JSON summ
 	$(K6) create configmap k6-script --from-file=llm.js=bench/k6/llm.js \
 	  --from-file=short.json=bench/workloads/short.json \
 	  --from-file=sessions.json=bench/workloads/sessions.json
-	$(K6) create configmap k6-env --from-literal=WORKLOAD=$(K6_WORKLOAD) \
+	$(K6) create configmap k6-env --from-literal=TARGET=$(K6_TARGET) --from-literal=WORKLOAD=$(K6_WORKLOAD) \
 	  --from-literal=SCENARIO=$(K6_SCENARIO) --from-literal=RATE=$(K6_RATE) \
 	  --from-literal=DURATION_S=$(K6_DURATION_S)
 	$(K6) apply -f deploy/k6/job.yaml

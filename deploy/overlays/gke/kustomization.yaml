@@ -30,3 +30,13 @@ patches:
         path: /spec/template/spec/tolerations
         value:
           - {key: workload, operator: Equal, value: llama, effect: NoSchedule}
+
+  # Rolling update without a surge pod. The llama pool has a maximum of 3
+  # nodes (8-vCPU quota), and each node holds one llama-server pod. At 3
+  # replicas, a surge pod gets no node, and the rollout never completes.
+  # The cost: during a rollout, one replica is missing for a short time.
+  - target: {kind: Deployment, name: llama-server}
+    patch: |-
+      - op: replace
+        path: /spec/strategy/rollingUpdate
+        value: {maxSurge: 0, maxUnavailable: 1}

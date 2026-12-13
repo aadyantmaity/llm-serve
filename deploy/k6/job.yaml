@@ -8,7 +8,9 @@
 # This file is not in the kustomize base: a benchmark is not part of the
 # deployment. The Makefile creates the two ConfigMaps that the Job uses:
 #   k6-script  bench/k6/llm.js and bench/workloads/{short,sessions}.json
-#   k6-env     WORKLOAD, SCENARIO, RATE, DURATION_S
+#   k6-env     TARGET, WORKLOAD, SCENARIO, RATE, DURATION_S and other
+#              script settings (bench/gke/ runners add more, for example
+#              K6_OUT=csv=/dev/stdout for the raw samples)
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -35,9 +37,6 @@ spec:
           workingDir: /tmp
           args: [run, --quiet, --no-color, /bench/k6/llm.js]
           env:
-            # The router Service, inside the cluster.
-            - name: TARGET
-              value: http://router.llm-serve.svc.cluster.local:8000
             # The script writes its JSON summary to SUMMARY_OUT. "stdout"
             # puts it in the pod log (kubectl logs job/k6).
             - {name: SUMMARY_OUT, value: stdout}
