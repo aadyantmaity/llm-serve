@@ -38,6 +38,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
+	// Discovery and health checks get their own context, cancelled only
+	// after the server has drained. During the drain, running requests
+	// may still retry, so the backend set must stay up to date.
+	bg, stopBackground := context.WithCancel(context.Background())
+	defer stopBackground()
+
 	// Discovery keeps the pool's backend set current in the background.
 	var disc discovery.Discoverer = discovery.Static{Addrs: cfg.Backends}
 	if cfg.BackendDNS != "" {
@@ -47,14 +53,14 @@ func run() error {
 		}
 		disc = d
 	}
-	pool := backend.NewPool(ctx, backend.HealthConfig{
+	pool := backend.NewPool(bg, backend.HealthConfig{
 		Interval: cfg.HealthInterval,
 		Timeout:  cfg.HealthTimeout,
 	}, backend.Limits{
 		MaxInflight: cfg.MaxInflightPerBackend,
 		MaxQueue:    cfg.MaxQueuePerBackend,
 	})
-	go disc.Run(ctx, pool.Update)
+	go disc.Run(bg, pool.Update)
 
 	pol, err := policy.New(cfg.Policy, cfg.PrefixHashLoadFactor)
 	if err != nil {
@@ -81,7 +87,9 @@ func run() error {
 
 	errc := make(chan error, 1)
 	go func() {
-		slog.Info("router listening", "addr", cfg.ListenAddr, "policy", cfg.Policy)
+		slog.Info("router listening", "addr", cfg.ListenAddr, "policy", cfg.Policy,
+			"backends", cfg.Backends, "backend_dns", cfg.BackendDNS,
+			"max_inflight", cfg.MaxInflightPerBackend, "max_queue", cfg.MaxQueuePerBackend)
 		errc <- srv.ListenAndServe()
 	}()
 
