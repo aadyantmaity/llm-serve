@@ -1,0 +1,60 @@
+# k6 load test as a Job inside the cluster. Run it with `make k6-gke`.
+#
+# Why in the cluster: the router Service is ClusterIP only (the project has
+# 4 external IP addresses, and the 4 nodes use all of them). From a laptop,
+# all requests would go through `kubectl port-forward`, which is slow and
+# would be the bottleneck of the benchmark.
+#
+# This file is not in the kustomize base: a benchmark is not part of the
+# deployment. The Makefile creates the two ConfigMaps that the Job uses:
+#   k6-script  bench/k6/llm.js and bench/workloads/{short,sessions}.json
+#   k6-env     WORKLOAD, SCENARIO, RATE, DURATION_S
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: k6
+  namespace: llm-serve
+  labels: {app: k6, app.kubernetes.io/part-of: llm-serve}
+spec:
+  # A benchmark must not run again silently after a failure.
+  backoffLimit: 0
+  # Kubernetes deletes the finished Job after 1 hour.
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: {app: k6}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # No toleration: k6 runs on the system node, not on a llama node.
+      # Thus it does not take CPU from a model server.
+      containers:
+        - name: k6
+          # The same k6 version as the local benchmarks.
+          image: grafana/k6:2.4.0
+          workingDir: /tmp
+          args: [run, --quiet, --no-color, /bench/k6/llm.js]
+          env:
+            # The router Service, inside the cluster.
+            - name: TARGET
+              value: http://router.llm-serve.svc.cluster.local:8000
+            # The script writes its JSON summary to SUMMARY_OUT. "stdout"
+            # puts it in the pod log (kubectl logs job/k6).
+            - {name: SUMMARY_OUT, value: stdout}
+          envFrom:
+            - configMapRef: {name: k6-env}
+          resources:
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: bench, mountPath: /bench, readOnly: true}
+      volumes:
+        # The script opens ../workloads/<name>.json, relative to itself.
+        # The items give the same layout as the bench/ directory.
+        - name: bench
+          configMap:
+            name: k6-script
+            items:
+              - {key: llm.js, path: k6/llm.js}
+              - {key: short.json, path: workloads/short.json}
+              - {key: sessions.json, path: workloads/sessions.json}

@@ -19,13 +19,20 @@ TAG             ?= $(shell git rev-parse --short HEAD)
 SYSTEM_MACHINE  ?= e2-standard-2
 LLAMA_MACHINE   ?= e2-standard-2
 LLAMA_MAX_NODES ?= 3
-DISK_GB         ?= 30
-# The free-trial billing account allows 8 vCPUs at the same time.
-# `make up` refuses a configuration above this limit (target check-vcpu).
+# 40 GB pd-balanced boot disk on each node. pd-balanced counts as SSD quota
+# (SSD_TOTAL_GB = 250). The GKE default, 100 GB, would need 400 GB for 4 nodes.
+DISK_GB         ?= 40
+# Quotas of the free-trial project (us-west1). `make up` runs check-quota and
+# refuses a configuration that can go above one of them.
+#   E2_CPUS = 8 (CPUS_ALL_REGIONS = 12), SSD_TOTAL_GB = 250,
+#   IN_USE_ADDRESSES = 4 (one external IPv4 address for each node),
+#   PREEMPTIBLE_CPUS = 0.
 VCPU_LIMIT      ?= 8
+SSD_LIMIT_GB    ?= 250
+IP_LIMIT        ?= 4
 # SPOT=1: the llama pool uses Spot VMs (about 70% cheaper, but Google can
-# stop a node with 30 s notice). Spot on a free-trial account is not
-# verified. See docs/design/deploy.md.
+# stop a node with 30 s notice). PREEMPTIBLE_CPUS is 0 in this project, so
+# Spot nodes possibly cannot start. Not verified. See docs/design/deploy.md.
 SPOT            ?= 0
 # Empty: the Cloud Build default machine (free tier). Example: e2-highcpu-8.
 BUILD_MACHINE   ?=
@@ -43,7 +50,8 @@ COMPOSE      := docker compose -f deploy/compose/compose.yaml $(if $(filter 1,$(
 .DEFAULT_GOAL := help
 .PHONY: help test images compose-up compose-down k8s-validate \
         kind-up kind-load kind-deploy kind-down \
-        up check-vcpu down registry push deploy
+        up check-quota down registry push deploy \
+        k6-gke
 
 help: ## Show the targets
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -99,19 +107,26 @@ kind-down: ## Delete the kind cluster
 # e2-micro, e2-small and e2-medium have 2 vCPUs.
 vcpus = $(if $(filter e2-micro e2-small e2-medium,$(1)),2,$(lastword $(subst -, ,$(1))))
 
-check-vcpu: ## Refuse a cluster that can use more vCPUs than VCPU_LIMIT
+check-quota: ## Refuse a cluster that can go above the project quotas
 	@sys=$(call vcpus,$(SYSTEM_MACHINE)); llama=$(call vcpus,$(LLAMA_MACHINE)); \
 	if ! [[ $$sys =~ ^[0-9]+$$ && $$llama =~ ^[0-9]+$$ ]]; then \
 	  echo "ERROR: cannot get the vCPU count of $(SYSTEM_MACHINE) or $(LLAMA_MACHINE)."; exit 1; fi; \
-	total=$$(( sys + llama * $(LLAMA_MAX_NODES) )); \
-	if (( total > $(VCPU_LIMIT) )); then \
-	  echo "ERROR: this configuration can use $$total vCPUs: 1 x $(SYSTEM_MACHINE) ($$sys)"; \
-	  echo "       + $(LLAMA_MAX_NODES) x $(LLAMA_MACHINE) ($$llama each). The limit is $(VCPU_LIMIT) (free trial)."; \
-	  echo "       Decrease LLAMA_MAX_NODES or use a smaller LLAMA_MACHINE. Nothing was created."; \
-	  exit 1; fi; \
-	echo "vCPU check: maximum $$total of $(VCPU_LIMIT) vCPUs."
+	nodes=$$(( 1 + $(LLAMA_MAX_NODES) )); \
+	cpu=$$(( sys + llama * $(LLAMA_MAX_NODES) )); \
+	ssd=$$(( nodes * $(DISK_GB) )); \
+	fail=0; \
+	if (( cpu > $(VCPU_LIMIT) )); then fail=1; \
+	  echo "ERROR: $$cpu vCPUs: 1 x $(SYSTEM_MACHINE) ($$sys) + $(LLAMA_MAX_NODES) x $(LLAMA_MACHINE) ($$llama each). Quota: $(VCPU_LIMIT)."; fi; \
+	if (( ssd > $(SSD_LIMIT_GB) )); then fail=1; \
+	  echo "ERROR: $$ssd GB of SSD disk: $$nodes nodes x $(DISK_GB) GB pd-balanced. Quota: $(SSD_LIMIT_GB) GB."; fi; \
+	if (( nodes > $(IP_LIMIT) )); then fail=1; \
+	  echo "ERROR: $$nodes external IPv4 addresses: one for each node. Quota: $(IP_LIMIT)."; fi; \
+	if (( fail )); then \
+	  echo "       Decrease LLAMA_MAX_NODES, LLAMA_MACHINE or DISK_GB. Nothing was created."; exit 1; fi; \
+	echo "Quota check (maximum use): $$cpu of $(VCPU_LIMIT) vCPUs, $$ssd of $(SSD_LIMIT_GB) GB SSD, $$nodes of $(IP_LIMIT) IP addresses."
 
-up: check-vcpu ## Create the GKE cluster (asks for confirmation; prints the cost)
+up: check-quota ## Create the GKE cluster (asks for confirmation; prints the cost)
+	@$(if $(SPOT_FLAG),echo "WARNING: SPOT=1. The PREEMPTIBLE_CPUS quota of this project is 0. Spot nodes possibly cannot start. Use SPOT=0 if the llama pool stays at 0 nodes.",true)
 	@echo "This creates in project $(PROJECT), zone $(ZONE):"
 	@echo "  1. GKE Standard zonal cluster '$(CLUSTER)'."
 	@echo "     Fee: 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster."
@@ -151,11 +166,13 @@ down: ## Delete the GKE cluster (safe to run two times)
 	@echo "The Artifact Registry images remain (a few cents per month). To delete them:"
 	@echo "  $(GCLOUD) artifacts repositories delete llm-serve --location $(REGION)"
 
-registry: ## Enable the APIs and create the Artifact Registry repository
-	$(GCLOUD) services enable container.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com
-	@$(GCLOUD) artifacts repositories describe llm-serve --location $(REGION) >/dev/null 2>&1 \
-	  && echo "Repository llm-serve exists" \
-	  || $(GCLOUD) artifacts repositories create llm-serve --location $(REGION) --repository-format docker
+registry: ## Create the Artifact Registry repository (skips it if it exists)
+	@if $(GCLOUD) artifacts repositories describe llm-serve --location $(REGION) >/dev/null 2>&1; then \
+	  echo "Repository llm-serve exists in $(REGION). Nothing to do."; \
+	else \
+	  $(GCLOUD) services enable container.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com && \
+	  $(GCLOUD) artifacts repositories create llm-serve --location $(REGION) --repository-format docker; \
+	fi
 
 push: ## Build the amd64 images with Cloud Build and push them (TAG=git commit)
 	@[[ -z $$(git status --porcelain -- router scaler docker scripts) ]] \
@@ -168,3 +185,30 @@ deploy: ## Deploy the gke overlay with the images of TAG
 	kubectl kustomize deploy/overlays/gke | sed 's#:TAG$$#:$(TAG)#' \
 	  | kubectl --context $(GKE_CONTEXT) apply -f -
 	kubectl --context $(GKE_CONTEXT) -n llm-serve rollout status deploy/router deploy/scaler --timeout 180s
+
+# ---- in-cluster k6 (GKE benchmarks) ---------------------------------------------
+# k6 runs as a Job in the cluster and sends requests to the router Service.
+# A port-forward from the laptop would be the bottleneck. The Job uses
+# bench/k6/llm.js and bench/workloads/*.json without changes.
+K6_CONTEXT    ?= $(GKE_CONTEXT)
+K6_WORKLOAD   ?= short
+K6_SCENARIO   ?= steady
+K6_RATE       ?= 1
+K6_DURATION_S ?= 60
+K6 := kubectl --context $(K6_CONTEXT) -n llm-serve
+
+k6-gke: ## Run the bench k6 script as a Job in the cluster; prints the JSON summary
+	$(K6) delete job k6 --ignore-not-found
+	@# create, not apply: apply would also copy the files (about 155 KB) into
+	@# an annotation, and annotations have a limit of 256 KB.
+	$(K6) delete configmap k6-script k6-env --ignore-not-found
+	$(K6) create configmap k6-script --from-file=llm.js=bench/k6/llm.js \
+	  --from-file=short.json=bench/workloads/short.json \
+	  --from-file=sessions.json=bench/workloads/sessions.json
+	$(K6) create configmap k6-env --from-literal=WORKLOAD=$(K6_WORKLOAD) \
+	  --from-literal=SCENARIO=$(K6_SCENARIO) --from-literal=RATE=$(K6_RATE) \
+	  --from-literal=DURATION_S=$(K6_DURATION_S)
+	$(K6) apply -f deploy/k6/job.yaml
+	@# The time limit includes the k6 drain time (GRACEFUL_S, max 120 s).
+	-$(K6) wait --for=condition=complete job/k6 --timeout=$$(( $(K6_DURATION_S) + 300 ))s
+	$(K6) logs job/k6

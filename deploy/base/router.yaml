@@ -45,6 +45,10 @@ spec:
             periodSeconds: 10
             failureThreshold: 3
 ---
+# ClusterIP (the default), not LoadBalancer, on purpose. The GKE project has
+# 4 external IP addresses, and the 4 nodes use all of them. Use
+# `kubectl port-forward` for access, and the in-cluster k6 Job (deploy/k6/)
+# for benchmarks.
 apiVersion: v1
 kind: Service
 metadata:
