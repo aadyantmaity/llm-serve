@@ -50,6 +50,7 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these r
     for rate in $RATES; do
       id="rep$rep-p$parallel-rate$rate"
       wait_backend_idle $PORT 180
+      QUIET_TAG=$id wait_quiet
       scrape "http://127.0.0.1:$PORT/metrics" "$OUT/$id.before.prom"
       k6_run "$OUT/$id.json" "$OUT/$id.log" -e TARGET="http://127.0.0.1:$PORT" -e WORKLOAD=short -e STREAM=1 \
         -e RATE="$rate" -e DURATION_S="$DURATION_S" -e GRACEFUL_S="$GRACEFUL_S" -e MAX_TOKENS="$MAX_TOKENS" -e RUN_ID="$id"

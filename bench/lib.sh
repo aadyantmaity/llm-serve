@@ -28,6 +28,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# require_ac_power: refuse to run on battery. macOS on battery can enable Low Power
+# Mode (pmset "lowpowermode 1" for Battery Power), which roughly halved llama.cpp
+# speed in our runs. Set ALLOW_BATTERY=1 to run anyway (e.g. FAKE=1 smoke tests).
+require_ac_power() {
+  [[ "${ALLOW_BATTERY:-0}" == 1 || "${FAKE:-0}" == 1 ]] && return 0
+  if ! pmset -g batt 2>/dev/null | head -1 | grep -q "AC Power"; then
+    log "on battery power: results would not be comparable; connect AC or set ALLOW_BATTERY=1"; exit 1
+  fi
+  if pmset -g 2>/dev/null | grep -Eq "lowpowermode[[:space:]]+1"; then
+    log "Low Power Mode is on; turn it off"; exit 1
+  fi
+}
+require_ac_power
+
 # build_bins: build the router and fakebackend from router/ into bench/bin (gitignored).
 build_bins() {
   mkdir -p "$BENCH/bin"
@@ -153,4 +167,23 @@ wait_backend_idle() {
     sleep 1; i=$((i + 1))
   done
   log "llama-server $port still busy after ${timeout}s"
+}
+
+# cpu_idle: system-wide idle CPU percent over a 2 s sample (macOS top).
+cpu_idle() { top -l 2 -s 2 -n 0 2>/dev/null | awk '/CPU usage/ {v=$7} END {sub("%","",v); print int(v)}'; }
+
+# wait_quiet [MIN_IDLE] [MAX_WAIT_S]: before a measurement, wait until the machine
+# is mostly idle. On AC power macOS runs background jobs (Spotlight, XProtect,
+# ANE model compiles) that can take 1-2 cores for minutes and slow llama.cpp.
+# Call it while our own servers are idle. Logs the idle value to $OUT/quiet.log.
+wait_quiet() {
+  local min=${1:-${MIN_IDLE:-90}} max=${2:-600} waited=0 idle
+  while :; do
+    idle=$(cpu_idle)
+    if (( idle >= min )); then break; fi
+    if (( waited >= max )); then log "machine still busy (idle ${idle}%); measuring anyway"; break; fi
+    (( waited == 0 )) && log "machine busy (idle ${idle}%), waiting"
+    sleep 10; waited=$((waited + 14))
+  done
+  echo "$(date +%T) idle=${idle}% waited=${waited}s ${QUIET_TAG:-}" >>"${OUT:-/tmp}/quiet.log"
 }

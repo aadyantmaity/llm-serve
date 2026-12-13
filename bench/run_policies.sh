@@ -57,6 +57,7 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do  # REP_LIST="2 3": run only these r
         start_backend $((BASE_PORT + i)) "$THREADS" "$PARALLEL" "$CTX" "$OUT/$id.llama$i.log"
       done
       for i in $(seq 0 $((N_SERVERS - 1))); do wait_ok "http://127.0.0.1:$((BASE_PORT + i))/health" 120; done
+      QUIET_TAG=$id wait_quiet
       start_router $ROUTER_PORT "$policy" "$backends" "$PARALLEL" "$MAX_QUEUE" "$OUT/$id.router.log"
       wait_router_healthy $ROUTER_PORT "$N_SERVERS" 30
 

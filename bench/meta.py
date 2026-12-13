@@ -50,6 +50,8 @@ def main():
             "cores_performance": sysctl("hw.perflevel0.physicalcpu"),
             "cores_efficiency": sysctl("hw.perflevel1.physicalcpu"),
             "memory_gb": round(int(sysctl("hw.memsize") or 0) / 2**30, 1),
+            "power_source": sh("pmset", "-g", "batt").splitlines()[0] if sh("pmset", "-g", "batt") else "",
+            "low_power_mode_now": "lowpowermode         1" in sh("pmset", "-g") or "lowpowermode 1" in sh("pmset", "-g"),
             "os": f"{platform.system()} {platform.release()} ({sh('sw_vers', '-productVersion')})",
         },
         "software": {
