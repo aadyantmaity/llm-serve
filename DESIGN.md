@@ -314,7 +314,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 |---|---|
 | Power of two choices | Good balance with little state. But it gives no cache locality. |
 | Plain consistent hashing (Envoy ring-hash, nginx `hash consistent`) | A hot session or a shared system prompt overloads one pod. |
-| Rendezvous hashing | The same locality and remapping properties. But a pick costs O(n), and it has no standard bounded-load form. |
+| Rendezvous hashing | The same locality and remapping properties. But each pick computes one hash for each backend. |
 | KV-aware routing that reads the slot state of each model server | The best cache hit rate. But it needs a new protocol with the model server. Section 9 gives this as a next step. |
 
 **Tradeoff.** `prefix-hash` depends on a good key. A completion prompt shorter than 512 bytes gets a new key when it becomes longer. Thus clients must send `X-Session-ID` for stickiness. The load in the capacity formula is the view of one router replica only.
@@ -438,6 +438,154 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 | A static `BACKENDS` list | Correct for docker compose and tests only. The router supports it. |
 
 **Tradeoff.** The router sees a new pod up to 2 s late. It also sees a removed pod up to 2 s late. The `preStop: sleep 15` on the model server covers the removal: the pod continues to serve while the router updates its list.
+
+### 5.9 Scaling on queue depth, not CPU
+
+**Decision.** The scaler uses demand (`queued + inflight + waiting_for_backend`) from the router. The target is 4 for each replica, which is the slot count. Details: [scaler.md](docs/design/scaler.md#signal-queue-depth-and-in-flight-requests-not-cpu).
+
+**Why.**
+
+- **CPU is the wrong signal.** llama.cpp uses all its threads for each token. One request already shows CPU near the limit. CPU is almost the same at 2 and at 20 concurrent requests.
+- CPU shows "the replica is busy". It does not show "users wait". An HPA on CPU adds replicas at the first request, or never. The threshold decides which.
+- **Demand above 4 for each replica means "requests wait in a queue".** Users feel this as latency. Thus it is the correct time to add a replica.
+- The router sees each request, including the requests that it holds because no backend exists. A metric from a pod cannot show these requests.
+
+**Alternatives considered.**
+
+| Option | Evaluation |
+|---|---|
+| HPA on CPU | The wrong signal (see above). |
+| HPA on a custom metric (prometheus-adapter) | Possible. But scale to zero needs the `HPAScaleToZero` feature gate, which is alpha. The 0 → 1 path also adds the scrape interval, the adapter and the HPA sync period (15 s). |
+| KEDA with the Prometheus scaler | Supports scale to zero. A good production choice. It needs the KEDA operator and CRDs. |
+| KEDA HTTP add-on | Its interceptor holds requests during scale from zero, as our router does. This is the production version of our design. |
+
+**Tradeoff.** We wrote and maintain approximately 600 lines of Go. For production, I recommend KEDA. In this project, the custom scaler needs no extra cluster components, reads `waiting_for_backend` directly, and has a unit test for each rule.
+
+### 5.10 Scale to zero and the cold-start hold
+
+**Decision.** `MIN_REPLICAS` is 0. After 5 minutes (`IDLE_TO_ZERO`) with zero demand, the scaler sets 0 replicas. At 0 replicas, the router holds new requests for a maximum of 180 s. The scaler sets 1 replica at the first tick with demand.
+
+**How it works.**
+
+1. A request arrives. No backend is healthy, so the router holds it and increases `waiting_for_backend`.
+2. The scaler polls `/internal/load` (each 2 s). It sees demand at 0 replicas. It sets 1 replica immediately, without a window (rule `cold_start`).
+3. Kubernetes starts a pod. On GKE, the cluster autoscaler can first add a node.
+4. The model loads. `/health` returns 200. The readiness probe passes, so the pod appears in DNS.
+5. The router finds the pod (DNS each 2 s) and probes it (each 1 s). The pool wakes all held requests.
+
+The scaler sets exactly 1 replica, not `ceil(waiting / 4)`. One replica stops the timeout. When that replica serves, the normal scale-up rule sees the real queue and adds more.
+
+**Measured.** In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, our estimate is 1.5 to 2 minutes, because the cluster autoscaler must add a node. We did not measure it yet.
+
+**Why.** An idle e2-standard-4 node costs approximately 0.134 USD each hour and does no work. The router holds requests, so a cold start is slow but it is not an error.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| `MIN_REPLICAS=1` | No cold start, but one node always runs. Use it for latency benchmarks. |
+| Fail requests at 0 replicas (503) and let clients retry | The user sees errors. The scaler also needs a different signal to start the first replica. |
+| Knative or the KEDA HTTP add-on | The same pattern (an activator or an interceptor holds requests). More components. |
+
+**Tradeoff.** The first user after an idle period waits for a full cold start. `COLD_START_TIMEOUT` (180 s) must be longer than the slowest cold start. The scaler's `STARTUP_GRACE` (3 minutes) has the same value. After that time, the held requests have failed already.
+
+### 5.11 Hysteresis
+
+**Decision.** Scale-up is fast and scale-down is slow. The two thresholds are different. Details: [scaler.md](docs/design/scaler.md#scale-down-one-step-slow-with-hysteresis).
+
+With `n` replicas and target `T` = 4:
+
+| Direction | Condition | Window | Step |
+|---|---|---|---|
+| Up | Demand > `T × n` in **all** samples | 10 s, and the window starts after the last scale-up | To `ceil(minimum demand / T)`, max +2 |
+| Down | Demand ≤ `T × (n − 1)` in all samples | 60 s, and no scale event in that time | −1 |
+| To zero | Demand = 0 in all samples | 5 minutes | To 0 |
+
+**Why.**
+
+- **The costs are not symmetric.** Too few replicas: users wait now. Too many replicas: we pay for an idle node for one minute. A wrong scale-down also costs a cold start later.
+- **The gap between `T × n` and `T × (n − 1)` stops flapping.** After a scale-down, the demand for each replica is still ≤ T. Thus a scale-down cannot cause a scale-up. Demand must increase by more than one replica's capacity first.
+- **The scale-up uses the minimum demand in the window.** A spike of 40 requests in one tick does not add 8 replicas.
+- **The step limit (+2)** limits the effect of a wrong measurement. The next window measures again.
+- The scaler divides demand by `spec.replicas`, not by the healthy backends. Thus pods that start already count as capacity.
+- The `pods_starting` rule holds a scale-up while new pods load. During a cold start, the queue is long because the new capacity does not serve yet.
+
+`TestNoFlapping` simulates 10 minutes of demand that moves across the scale-up threshold. The replica count does not change.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| HPA-style ratio (`ceil(current × metric / target)`) with a 10% tolerance and a 5-minute stabilization window | Similar result. The HPA formula is less clear for a queue signal, and it is not in our control loop. |
+| A PID controller | Too complex for a signal that changes in steps of one request. |
+| Symmetric thresholds | Demand near the threshold causes flapping. Each flap costs a cold start. |
+
+**Tradeoff.** The cluster keeps extra replicas for at least 60 s after the load decreases. A sudden burst waits 10 s before the first scale-up. During that time, the queues and 429 protect latency.
+
+### 5.12 Fail-safe polling
+
+**Decision.** When a poll fails, the scaler deletes its full sample history and holds the replica count. Details: [scaler.md](docs/design/scaler.md#safe-behavior-when-data-is-missing).
+
+**Why.**
+
+- A failed poll is a network error, a timeout, a status other than 200, incorrect JSON or a negative number.
+- The windows must not have gaps. Example: 50 s of idle samples, then a 30 s outage. If the scaler kept the old samples, the first good sample would complete "60 s of idle".
+- With no samples, `Decide` returns `no_data` and holds.
+- Result: **a router outage can delay a scale-down, but it cannot cause a scale-down.**
+- When the router is down, the scaler cannot know if there is no traffic or if it cannot see the traffic. Less capacity during an incident makes the incident worse.
+
+Other safe rules:
+
+| Event | Action |
+|---|---|
+| The API server fails on a read | Skip the tick. Keep the history. |
+| The API server fails on a write, or returns Conflict | Log and count the error. Do not retry in this tick. The next tick reads the state again. |
+| The scaler starts again | Empty history. No change (except 0 → 1) until each window is full. |
+| SIGTERM | Complete the tick and stop. Do not change the replicas. |
+
+**Measured.** The kind end-to-end test stopped the fake router for 25 s at 4 replicas, with a 15 s cooldown. The scaler made 25 `no_data` decisions and kept 4 replicas.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| Treat a failed poll as zero demand | A router outage then causes a scale to zero. |
+| Skip only the failed sample | The windows then contain gaps and can complete with old data. |
+
+**Tradeoff.** After an outage, a scale-up also waits for a full new window (10 s). Scale from zero still works on the first good sample.
+
+### 5.13 The scale subresource and least-privilege RBAC
+
+**Decision.** The scaler calls `GetScale` and `UpdateScale` on `deployments/scale`. Its Role gives only these permissions. Details: [scaler.md](docs/design/scaler.md#rbac-least-privilege).
+
+| apiGroup | resource | resourceNames | verbs |
+|---|---|---|---|
+| `apps` | `deployments/scale` | `llama-server` | `get`, `update` |
+| `apps` | `deployments` | `llama-server` | `get` |
+
+**Why.**
+
+- RBAC can give `update` on `deployments/scale` without `update` on `deployments`. The scaler can change the replica count and nothing else.
+- A compromised scaler cannot change the image, add a container or mount a secret.
+- It is a Role, not a ClusterRole. `resourceNames` names only `llama-server`. The scaler cannot scale the router or itself.
+- HPA, KEDA and `kubectl scale` use the same interface.
+- Each write sends the `resourceVersion` that the scaler read. If a different client changed the Deployment, the write fails with Conflict, and the next tick decides again.
+- The kind test checks the Role with `kubectl auth can-i` and runs the scaler with the ServiceAccount token.
+
+Two related rules in the manifests:
+
+- The `llama-server` manifest has **no `replicas` field**. With the field, each `kubectl apply` sets the count back. Without it, `apply` does not change the scaler's value. Details: [deploy.md](docs/design/deploy.md#the-replicas-field).
+- The scaler Deployment uses the `Recreate` strategy. A rolling update runs two scalers at the same time, and they can cancel the decisions of each other.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| `update` or `patch` on `deployments` | A bug can change any field of the Deployment. |
+| A ClusterRole | Permissions outside the namespace are not necessary. |
+| A CRD and an operator | More code and more permissions for one number. |
+
+**Tradeoff.** One scaler replica and no leader election. If the scaler stops, the cluster keeps its current size until the Deployment starts the scaler again. [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives a Lease-based design for more replicas.
 
 ## 6. Failure modes
 
