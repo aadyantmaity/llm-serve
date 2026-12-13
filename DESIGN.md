@@ -821,8 +821,8 @@ Other choices:
 
 | What fails | What happens | How we see it |
 |---|---|---|
-| A model server stops (crash, pod deleted, OOM kill) | Streams that started on it stop without `[DONE]`; the client sees a reset. Queued and new requests get a connection error, and the router retries them on a different backend. Passive ejection removes the backend immediately. The Deployment starts a new pod. | `router_backend_healthy{backend}` = 0, `router_retries_total{reason="connect"}`, `kube_pod_container_status_restarts`, router log "backend ejected" |
-| A model server does not answer (it accepts TCP, but sends nothing) | Two probe timeouts (2 s) remove it from the routing set. Requests that already run on it wait until the client stops, because the router has no backend response timeout. The liveness probe restarts it after approximately 30 s. | `router_backend_healthy` = 0, TTFB and duration increase, liveness restarts |
+| A model server stops (crash, pod deleted, OOM kill) | Streams that started on it stop without `[DONE]`; the client sees a reset. Queued and new requests get a connection error, and the router retries them on a different backend. Passive ejection removes the backend immediately. The Deployment starts a new pod. | `router_backend_healthy{backend}` = 0, `router_retries_total{reason="connect"}`, the restart count in `kubectl get pods`, router log "backend ejected" |
+| A model server does not answer (it accepts TCP, but sends nothing) | Two probe timeouts (2 s) remove it from the routing set. Requests that already run on it, or wait in its queue, wait until the client stops. The router has no backend response timeout. The liveness probe restarts the server after approximately 30 s. | `router_backend_healthy` = 0, TTFB and duration increase, liveness restarts |
 | A model server loads the model (503) | The router retries the request on a different backend. The active check keeps the backend out of the routing set until it returns 200. | `router_retries_total{reason="status_503"}` |
 | All model servers are down, or there are 0 replicas | The router holds the requests for a maximum of 180 s. The scaler sees demand at 0 replicas and sets 1 replica. If no backend is ready in time, the client gets 503. | `router_waiting_for_backend`, `router_rejected_total{reason="cold_start_timeout"}`, `scaler_decisions_total{reason="cold_start"}` |
 | Overload (more requests than the slots and queues can hold) | The router returns 429 with `Retry-After: 1`. After 10 s of high demand, the scaler adds up to 2 replicas. | `router_rejected_total{reason="queue_full"}`, `router_backend_queue_depth`, `scaler_decisions_total{reason="high_load"}` |
@@ -852,12 +852,67 @@ We compared the design documents with the code. Where they are different, the co
 
 ## 8. Known limitations
 
-This section is not written yet.
+| Limitation | Effect | Section |
+|---|---|---|
+| One router replica | The router is a single point of failure. A router restart loses the queues and the running streams. | 5.2, 9 |
+| The load is the view of one router | With more router replicas, each replica balances only its own requests. The scaler reads only one router. | 5.3, 7 |
+| Early binding to a backend | A queued request stays on its backend. It does not move when a different backend becomes free, or when its backend becomes unhealthy. | 5.4 |
+| No backend response timeout | A model server that accepts a request but never answers keeps that request until the client stops. | 6 |
+| No retry after the first byte | A model server failure cuts the running streams. The client must retry. | 5.6 |
+| Cache locality from a key only | `prefix-hash` guesses the cache state from a hash. It does not know which prefixes each model server has. | 5.3 |
+| No request priority and no fairness between clients | One client can fill all queues. | 9 |
+| No authentication, TLS or per-client rate limits | Do not expose the router to the internet. | 1 |
+| One scaler replica, no leader election | If the scaler stops, there is no autoscaling and no scale from zero. | 5.13 |
+| CPU only, 0.5B model | The numbers do not apply to GPU serving. | 1 |
+| Not measured on GKE yet | The GKE cold start (estimate 1.5 to 2 minutes) and the Cloud Build configuration are not tested. | 5.10, 5.19 |
+| Benchmarks on a laptop | The M4 has performance and efficiency cores. The numbers show the shape of the results only. | 5.21 |
+| Prometheus has `emptyDir` storage | The metrics are lost when the pod stops. | |
 
 ## 9. What I would do next
 
-This section is not written yet.
+| # | Change | Why | How |
+|---|---|---|---|
+| 1 | **More router replicas** | Remove the single point of failure. | The scaler resolves a headless Service for the router pods and adds the `/internal/load` values of all pods. Alternative: the scaler reads `sum(router_backend_queue_depth)` from Prometheus. Each replica keeps its local view for routing. |
+| 2 | **Shared load state** (only if necessary) | A global view of the load for `least-outstanding` and bounded loads. | A shared store (for example Redis) with load counts. It adds a network call to each request and a new dependency. First, measure if local views are a problem. Power-of-two-choices on local views is a cheaper improvement. |
+| 3 | **KV-aware routing** | More cache hits than a hash. | Read the slot state of each model server (`GET /slots`, `llamacpp:*` metrics) and score each backend by cached prefix and queue length. This is the method of the Gateway API Inference Extension. |
+| 4 | **Request priority** | Interactive requests must not wait behind batch requests. | Two FIFO queues in each `Limiter`, with a strict priority or a weighted share. Then per-client fair queueing. |
+| 5 | **Late binding for `least-outstanding`** | A request takes the first free slot on any backend. Better tail latency. | One central queue for keyless requests. Keep per-backend queues for `prefix-hash`. |
+| 6 | **Autoscaling on a TTFT SLO** | The user feels TTFT, not queue depth. | Keep queue depth as the fast signal. Add a slow rule: when the p95 TTFT is above the SLO for some minutes, add a replica, also if the queue is short. |
+| 7 | **KEDA and the HTTP add-on** | A supported component in place of our scaler. | KEDA Prometheus scaler on `router_backend_queue_depth` and `router_waiting_for_backend`, or the HTTP add-on interceptor in place of our cold-start hold. |
+| 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
+| 9 | **Backend response timeout and hedging for TTFT** | Remove the effect of a model server that does not answer. | A timeout to the first byte for streamed requests. Move the queued requests of an unhealthy backend to the others. |
+| 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidates: a bounded internal queue that returns 503 (the router already retries 503); chunked prefill, so a long prompt does not stop the decode of other slots; an endpoint that gives the cached prefix hashes of each slot for KV-aware routing. The source build (5.15) can apply the patch. |
+| 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-4 nodes. |
+| 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
 
 ## 10. Interview cheat sheet
 
-This section is not written yet.
+**1. Why did you write your own router and not use Envoy?**
+Scale from zero needs a router that holds requests at zero endpoints and reports them to the scaler. Envoy fails immediately when no host is healthy. The `prefix-hash` key also comes from the JSON body, and Envoy needs a Lua or Wasm filter for that. For production, I recommend Envoy with the Gateway API Inference Extension.
+
+**2. How does `prefix-hash` work?**
+It sends all turns of a chat to the same model server, so the server uses its KV cache of the earlier turns. It uses consistent hashing: 100 points for each backend on a ring, so a scale event moves only approximately 1/n of the keys. Bounded loads (Mirrokni et al., Google, 2016) limit each backend to 1.25 times the average load, so a hot key moves to the next backend on the ring.
+
+**3. Why do you return 429 and not queue all requests?**
+llama-server queues all requests with no limit, so the router must apply the limit. Above the maximum throughput, a longer queue only adds latency, and clients time out after the work is done. A bounded queue keeps the latency of accepted requests in a known range, and the queue depth tells the scaler to add replicas.
+
+**4. When does the router retry?**
+Only before the client gets the first byte: connection errors, connect timeouts, and 502 or 503 from the backend, on a backend not tried, max 2 retries. A completion has no side effects, so a retry costs only compute. After the first byte, a retry adds a second, different answer, so the router aborts the connection.
+
+**5. Why not an HPA on CPU?**
+llama.cpp uses all its threads for each token, so one request already shows CPU near the limit. CPU shows "busy", not "users wait". The scaler uses demand (queued plus in-flight plus held requests) with a target of 4 for each replica, which is the slot count.
+
+**6. How does scale from zero work, and how long does it take?**
+The router holds the request and reports `waiting_for_backend`. The scaler sees demand at 0 replicas and sets 1 replica at the next 2-second tick. In kind, the median time to the first byte was 4.58 s. On GKE, a new node adds approximately one minute, so the router holds requests for up to 180 s.
+
+**7. How do you prevent flapping and unsafe scale-downs?**
+Scale-up needs demand above `4 × n` for 10 s. Scale-down needs demand at or below `4 × (n − 1)` for 60 s, so a scale-down cannot cause a scale-up. A failed poll deletes the sample history, so a router outage can delay a scale-down but never cause one.
+
+**8. What happens when a pod dies during a request?**
+Streams that started on it stop, and the client sees a reset, not a false `[DONE]`. Queued and new requests get a connection error, and the router retries them on a different backend and ejects the dead one immediately. In kind, we killed 1 of 3 pods under load, and 403 of 406 requests returned 200.
+
+**9. How did you size the CPU and the batching?**
+An e2-standard-4 has 2 physical cores with hyperthreads and approximately 3.92 allocatable CPUs. One pod of 3 CPU with 3 threads fits, and threads equal the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
+
+**10. How do you know that your benchmark numbers are correct?**
+TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix, so only routing decides the cache hits. k6 uses an open arrival model, and each cell starts new servers and runs 3 times in a rotated order.
