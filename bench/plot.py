@@ -60,9 +60,10 @@ def plot_policies(res):
     for ax, (col, title) in zip(axes, panels):
         for i, pol in enumerate(policies):
             a = agg(df[df["policy"] == pol], ["offered_req_per_s"], col)
-            errline(ax, a["offered_req_per_s"], a, SERIES[i], pol)
+            dodge = (i - 1) * 0.008  # small x offset so the error bars do not hide each other
+            errline(ax, a["offered_req_per_s"] + dodge, a, SERIES[i], pol)
         ax.set_title(title, loc="left", fontsize=10)
-        ax.set_xlabel("Offered load (requests/s)")
+        ax.set_xlabel("Offered load (requests/s, 4 per session)")
         if col == "cache_hit_ratio":
             ax.set_ylim(0, 1)
             ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
