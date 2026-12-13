@@ -45,6 +45,9 @@ Dockerfile `ENV` defaults and (later) the k8s manifest all set the same
 `LLAMA_ARG_*` names. So the batching benchmark can sweep parameters with
 `docker run -e ...` or a manifest patch and never rebuild. Command-line args
 still work too, because the image ENTRYPOINT is `llama-server` itself.
+If both are set, the command-line arg wins. This was checked in the container:
+`docker run -e LLAMA_ARG_N_PARALLEL=8 -e LLAMA_ARG_CTX_SIZE=16384 llama-server:dev --threads 2`
+logs `n_threads = 2`, `n_slots = 8, n_ctx_slot = 2048`.
 
 | Env var | Image default | Local default | Why |
 |---|---|---|---|
@@ -340,7 +343,52 @@ data: {"index":0,"content":"","tokens":[],"id_slot":0,"stop":true,"model":"...",
 
 ## Cold start
 
-COLD_START_PLACEHOLDER
+A new replica becomes ready after **image pull** (skipped if the node
+already has the image), then **container start**, then **model load** (mmap of
+the GGUF plus KV/compute buffer allocation), and finally `/health` returns 200.
+
+**Image size**
+
+| | amd64 | arm64 |
+|---|---|---|
+| Official base `server-b13235` (compressed) | 316 MB | 308 MB |
+| Model layer | 491 MB uncompressed (~477 MB compressed; quantized weights barely compress) | same |
+| **Total `llama-server:dev`** (compressed content) | **793 MB** | **786 MB** |
+
+The model is about 60% of the image. The rest is mostly the official image's
+Ubuntu userland with Python. A slimmer base (distroless with only
+`llama-server` and its `.so` files) could save about 250 MB of pull. We
+skipped that for now, because it would mean building llama.cpp ourselves (see
+above).
+
+**Measured container start to `/health` 200** (image already local; host
+page cache warm):
+
+| Image | Trials | Start to 200 |
+|---|---|---|
+| linux/amd64, under QEMU/Rosetta emulation on the M4 | 3 | 1.19 s, 1.28 s, 1.16 s |
+| linux/arm64, native | | not measured yet: the local Docker store has a corrupted copy of the arm64 base layer (see commit history) |
+| native macOS build (`run-llama-local.sh`, CPU) for reference | several | 0.7 s warm, 16.5 s with a cold page cache |
+
+How it was measured: wall-clock from just before `docker run -d` until the
+first `GET /health` that returns 200 (polled every 50 ms). That includes
+creating the container. During the load window `/health` returns 503
+`Loading model`. Before that the connection is refused.
+
+**What this means for scale-from-zero on GKE (estimates, to be measured
+there):** with a warm page cache the model loads in about 1 s, so cold start
+is dominated by (1) the **image pull** on a node that doesn't have it yet:
+about 790 MB, roughly 10-20 s from Artifact Registry in the same region,
+including decompression; and (2) on a fresh node, **reading the 491 MB GGUF
+from the boot disk** into the page cache, a few seconds on pd-balanced. If a
+node already ran a replica, both mostly disappear: a pod that restarts on the
+same node is ready in about 1-2 s. That's also why we don't download the
+model at startup: that would add a 470 MB internet download (about 45-90 s in
+our tests, depending on HF throughput) to *every* new pod.
+
+`/health` only reports 200 once the model is fully loaded, so it is the right
+Kubernetes **readiness** probe. Use a generous `initialDelaySeconds` or a
+startupProbe for liveness so slow pulls and loads aren't killed.
 
 ## Surprises
 
