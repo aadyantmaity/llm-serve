@@ -3,6 +3,7 @@
 package backend
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 )
@@ -14,6 +15,11 @@ type Backend struct {
 	// discovery updates.
 	Addr string
 	URL  *url.URL
+
+	// The fields below belong to the Pool and are guarded by Pool.mu.
+	healthy    bool
+	failures   int                // consecutive failed health probes
+	stopHealth context.CancelFunc // stops this backend's health loop
 }
 
 // New parses addr and returns a Backend.

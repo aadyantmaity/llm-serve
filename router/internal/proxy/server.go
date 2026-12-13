@@ -116,15 +116,19 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 // the status sent to the client, the backend used ("none" if no backend
 // was reached) and the time of the first response body byte.
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) (status int, backendAddr string, firstByte time.Time) {
-	all := s.pool.All()
+	all := s.pool.Healthy()
 	if len(all) == 0 {
-		writeError(w, http.StatusServiceUnavailable, "no backends")
+		writeError(w, http.StatusServiceUnavailable, "no healthy backends")
 		return http.StatusServiceUnavailable, "none", time.Time{}
 	}
 	b := all[s.next.Add(1)%uint64(len(all))]
 	res := s.forward(w, r, body, b)
 	if !res.committed {
 		slog.Warn("backend failed", "backend", b.Addr, "err", res.err)
+		var ue *errUpstream
+		if errors.As(res.err, &ue) && ue.reason == "connect" && r.Context().Err() == nil {
+			s.pool.MarkFailed(b)
+		}
 		writeError(w, http.StatusBadGateway, "backend unavailable")
 		return http.StatusBadGateway, b.Addr, time.Time{}
 	}

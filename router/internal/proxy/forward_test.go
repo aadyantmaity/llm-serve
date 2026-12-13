@@ -17,7 +17,7 @@ import (
 // backend has produced event i+1.
 func sseBackend(t *testing.T, n int, step <-chan struct{}, cancelled chan<- struct{}) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
@@ -34,12 +34,12 @@ func sseBackend(t *testing.T, n int, step <-chan struct{}, cancelled chan<- stru
 			w.(http.Flusher).Flush()
 		}
 		io.WriteString(w, "data: [DONE]\n\n")
-	}))
+	})
 }
 
 func TestForwardNonStreaming(t *testing.T) {
 	var gotPath, gotBody, gotHeader string
-	be := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	be := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
@@ -47,8 +47,7 @@ func TestForwardNonStreaming(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTeapot)
 		io.WriteString(w, `{"ok":true}`)
-	}))
-	defer be.Close()
+	})
 
 	router := httptest.NewServer(newTestServer(t, be.URL).Handler())
 	defer router.Close()
@@ -76,7 +75,6 @@ func TestForwardNonStreaming(t *testing.T) {
 func TestForwardStreamsEachChunkWithoutBuffering(t *testing.T) {
 	step := make(chan struct{})
 	be := sseBackend(t, 3, step, nil)
-	defer be.Close()
 	router := httptest.NewServer(newTestServer(t, be.URL).Handler())
 	defer router.Close()
 
@@ -103,7 +101,6 @@ func TestClientCancelReachesBackend(t *testing.T) {
 	step := make(chan struct{})
 	cancelled := make(chan struct{})
 	be := sseBackend(t, 100, step, cancelled)
-	defer be.Close()
 	router := httptest.NewServer(newTestServer(t, be.URL).Handler())
 	defer router.Close()
 
@@ -124,13 +121,16 @@ func TestClientCancelReachesBackend(t *testing.T) {
 	}
 }
 
-func TestForwardBackendDown(t *testing.T) {
-	be := httptest.NewServer(http.NotFoundHandler())
-	url := be.URL
+func TestBackendDownIsEjected(t *testing.T) {
+	be := newBackend(t, func(w http.ResponseWriter, r *http.Request) {})
+	s := newTestServer(t, be.URL)
+	router := httptest.NewServer(s.Handler())
+	defer router.Close()
+
+	b := s.pool.Healthy()[0]
+	be.CloseClientConnections()
 	be.Close() // nothing listens on this port now
 
-	router := httptest.NewServer(newTestServer(t, url).Handler())
-	defer router.Close()
 	resp, err := http.Post(router.URL+"/v1/completions", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +138,9 @@ func TestForwardBackendDown(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	if s.pool.IsHealthy(b) {
+		t.Error("backend should be ejected after a connection error")
 	}
 }
 

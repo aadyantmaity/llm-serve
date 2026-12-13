@@ -46,7 +46,10 @@ func run() error {
 		}
 		disc = d
 	}
-	pool := backend.NewPool()
+	pool := backend.NewPool(ctx, backend.HealthConfig{
+		Interval: cfg.HealthInterval,
+		Timeout:  cfg.HealthTimeout,
+	})
 	go disc.Run(ctx, pool.Update)
 
 	mux := proxy.NewServer(pool, cfg.Policy, metrics.New()).Handler()

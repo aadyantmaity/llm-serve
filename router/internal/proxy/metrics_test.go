@@ -11,10 +11,9 @@ import (
 )
 
 func TestMetricsRecorded(t *testing.T) {
-	be := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	be := newBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "data: {}\n\ndata: [DONE]\n\n")
-	}))
-	defer be.Close()
+	})
 	s := newTestServer(t, be.URL)
 	router := httptest.NewServer(s.Handler())
 	defer router.Close()
