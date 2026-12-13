@@ -41,8 +41,8 @@ Each part has a small interface or type. Thus, tests can replace each part:
 2. **Parse a small part of the body.** The router reads `stream` (for metric labels) and the routing key (for `prefix-hash`). It forwards the original bytes, not a new encoding. It does not validate the request. llama-server validates it, and the router sends its 400 to the client.
 3. **Hold the request during a cold start.** If no backend is healthy, the request waits. It waits until a backend is healthy or until `COLD_START_TIMEOUT` (180s) ends. During the wait, the request counts in `waiting_for_backend`. After the timeout, the client gets 503.
 4. **Select a backend.** The policy selects from the healthy backends that this request did not try yet.
-5. **Get a slot on that backend** (see section 4). If its queue is full, the router tries the other backends, the least loaded first. If all queues are full, the client gets **429** with `Retry-After`.
-6. **Forward the request.** The router sends the request with the context of the client. It copies the status and the headers and flushes them. Then it copies the body and flushes after each read.
+5. **Get a slot on that backend** (see section 4). If its queue is full, the router tries the other backends, the least loaded first. If all queues are full, the client gets **429** with `Retry-After`. If the backend leaves the routing set while the request waits, the router goes back to step 3 with this request.
+6. **Forward the request.** The router sends the request with the context of the client and the backend timeouts (section 5a). It copies the status and the headers and flushes them. Then it copies the body and flushes after each read.
 7. **Retry or stop.** If the attempt failed before the client got a byte, the router retries on a different backend (section 5). Else the request is complete.
 8. **Release the slot** and record the metrics.
 
@@ -151,6 +151,19 @@ The `Limiter` operates as follows:
 - If all backends are full, the client gets **429** with `Retry-After` (`RETRY_AFTER`, default 1s). Thus, 429 always means "all backends are full".
 - If the client of a waiting request disconnects, the request leaves the queue. Sometimes `Release` gives a slot to that request at the same time. Then the request gives the slot to the next request, so no slot is lost. A stress test with `-race` examines this case.
 
+**A backend that leaves the routing set.** A backend leaves the routing set when the router ejects it, when it becomes unhealthy, or when discovery removes it. Then the pool calls `Limiter.Close`:
+
+- `Close` wakes all requests in the queue with `ErrBackendGone`.
+- After `Close`, `Acquire` returns `ErrBackendGone` immediately. The backend gets no new requests.
+- Requests that have a slot continue. They call `Release` normally.
+- When the backend becomes healthy again, the pool calls `Limiter.Open`.
+
+A request that gets `ErrBackendGone` sent no bytes to the backend. Thus, the router routes it again through the policy. It goes to a healthy backend, or to the cold-start hold if no backend is healthy. This is not a failed attempt, and it does not use a retry. The metric `router_rerouted_total` counts these requests.
+
+**The race between `Release` and `Close`.** Each queued request has a `waiter` with a channel and an error field. `Release` sets the error to nil and closes the channel: the request now has a slot. `Close` sets the error to `ErrBackendGone` and closes the channel: the request has no slot. Both functions change the waiter under the limiter lock. If the client disconnects at the same time, the request reads the error field. It gives the slot to the next request only if `Release` woke it. A stress test with `-race` runs `Close`, `Open`, `Release` and cancellations at the same time and finds no lost slot.
+
+**Lock order.** The pool changes the health of a backend and opens or closes its limiter in one critical section. Thus, the routing set and the limiter state agree. The lock order is: first the pool lock, then the limiter lock. The limiter never takes the pool lock.
+
 **Why does the router have a queue?** llama-server has `--parallel` slots and an internal queue with no limit. If the router sent all requests to llama-server, it could not do these things:
 
 - See the waiting requests. The scaler needs that number.
@@ -163,7 +176,7 @@ The `Limiter` operates as follows:
 
 The router retries an attempt on a different backend only when all of these conditions are true:
 
-1. The attempt failed **before the client got a byte**. Failures of this type are connection refused, connection reset and connect timeout (2s). A 502 or a 503 from the backend is also of this type. llama-server sends 503 while it loads the model.
+1. The attempt failed **before the client got a byte**. Failures of this type are connection refused, connection reset and a backend timeout before the first byte (section 5a). A 502 or a 503 from the backend is also of this type. llama-server sends 503 while it loads the model.
 2. The client is connected.
 3. A healthy backend is available that this request did not try.
 4. The router made fewer than `MAX_RETRIES` (2) retries.
@@ -175,8 +188,39 @@ The router retries an attempt on a different backend only when all of these cond
 Other rules:
 
 - The router sends a 4xx or a 500 from the backend to the client without a retry. These errors are about the request, or they come from a bug that occurs again.
-- A connection error also removes the backend from the routing set immediately (passive ejection).
+- A connection error or a timeout before the first byte also removes the backend from the routing set immediately (passive ejection). The requests in its queue then go to other backends (section 4).
 - If the failed backend was the last healthy backend, the retry waits in the cold-start hold until a backend is healthy.
+
+## 5a. Backend timeouts
+
+Without backend timeouts, a model server that accepts a request and then sends nothing keeps that request until the client stops. Each attempt has its own context. The context has the client context as its parent and adds these timeouts:
+
+| Timeout | Env | Default | Applies to | Measures |
+|---|---|---|---|---|
+| Connect | `BACKEND_CONNECT_TIMEOUT` | `2s` | All requests | The TCP connect to the backend. |
+| First byte | `BACKEND_FIRST_BYTE_TIMEOUT` | `30s` | Streamed requests | The time from the start of the attempt to the response headers. |
+| Request | `BACKEND_REQUEST_TIMEOUT` | `300s` | Non-streamed requests | The full attempt, from the start to the last body byte. |
+| Stream idle | `BACKEND_STREAM_IDLE_TIMEOUT` | `30s` | Streamed requests | The longest time between two reads of the body, after the headers. |
+
+The value 0 turns off the first-byte, request and stream-idle timeouts.
+
+**Why two types of requests?**
+
+- For a stream, llama-server sends the response headers before it processes the prompt. Thus, the first-byte timeout can be short. After the headers, the stream-idle timeout measures each gap. The first gap is the prompt processing (the time to the first token). The other gaps are between tokens.
+- For a non-streamed request, llama-server sends the headers only after the full generation. A short header timeout would stop correct long generations. Thus, the router uses one longer timeout for the full attempt.
+
+**What a timeout does.**
+
+| When | Result |
+|---|---|
+| Before the first byte to the client | The attempt fails with the reason `timeout_first_byte` or `timeout_request`. The router ejects the backend (passive ejection) and retries on a different backend with the rules of section 5. |
+| After the first byte to the client | The router aborts the client connection. This is the same as a backend that stops during a stream. The router does not retry. |
+
+**How the router knows the cause.** A timeout cancels the attempt context with `context.WithCancelCause`. The cause is a `timeoutError` with the timeout kind. A client disconnect cancels the same context, but without this cause. Thus, the router counts a timeout only when the backend was too slow, not when the client left.
+
+**Why eject on a timeout?** A backend that hangs for one request usually hangs for all requests. Its `/health` can still return 200. For example, the HTTP threads of llama-server can answer while the inference loop does not move. Then the active check never removes the backend. Passive ejection removes it, and the requests in its queue go to other backends. If the backend is correct, the next good probe adds it again within 1s.
+
+The metric `router_backend_timeouts_total{kind}` counts the timeouts. The kinds are `connect`, `first_byte`, `request` and `stream_idle`.
 
 ## 6. Discovery and health
 
@@ -196,7 +240,9 @@ Other rules:
 |---|---|
 | The router finds a new backend. | The backend is **unhealthy** at the start. The router sends a probe immediately. The backend joins after its first 200. |
 | 2 probes in sequence fail on a healthy backend. | The backend leaves the routing set. One slow probe on a busy pod must not remove capacity when the load is high. |
-| A real request gets a connection error (passive ejection). | The backend leaves the routing set immediately. It joins again after its next good probe. |
+| A real request gets a connection error or a timeout before the first byte (passive ejection). | The backend leaves the routing set immediately. It joins again after its next good probe. |
+
+When a backend leaves the routing set, the requests in its queue go to other backends (section 4).
 
 The pool tells the waiting requests about health changes. To do this, it closes the current channel and makes a new channel. This action wakes all requests in the cold-start hold at the same time. A channel works in a `select` with the request context. `sync.Cond` does not.
 
@@ -245,7 +291,9 @@ These requests are not in the counts:
 | `router_backend_queue_depth` | gauge | `backend` | The queue length for each backend. This is the scaling signal. |
 | `router_backend_healthy` | gauge | `backend` | 1 if the backend is in the routing set. |
 | `router_waiting_for_backend` | gauge | | The number of requests in the cold-start hold. |
-| `router_retries_total` | counter | `reason` | `connect`, `status_502`, `status_503`. |
+| `router_retries_total` | counter | `reason` | `connect`, `status_502`, `status_503`, `timeout_first_byte`, `timeout_request`. |
+| `router_backend_timeouts_total` | counter | `kind` | Backend timeouts: `connect`, `first_byte`, `request`, `stream_idle` (section 5a). |
+| `router_rerouted_total` | counter | | Queued requests that the router routed again, because their backend left the routing set (section 4). |
 | `router_rejected_total` | counter | `reason` | `queue_full` (429) and `cold_start_timeout` (503). |
 
 **Buckets.** The default Prometheus buckets (5ms to 10s) are for web APIs. A completion from a 0.5B model on a CPU takes from approximately 100ms (a few tokens) to more than one minute. Hundreds of tokens, or a queue wait, take that long. A cold-start hold can continue for 180s. Thus, the router uses these buckets:
@@ -282,6 +330,10 @@ The router reads environment variables. Flags override them (see `router -h`).
 | `HEALTH_CHECK_INTERVAL` | `-health-interval` | `1s` | |
 | `HEALTH_CHECK_TIMEOUT` | `-health-timeout` | `1s` | |
 | `MAX_RETRIES` | `-max-retries` | `2` | |
+| `BACKEND_CONNECT_TIMEOUT` | `-connect-timeout` | `2s` | The TCP connect timeout. It must be more than 0. |
+| `BACKEND_FIRST_BYTE_TIMEOUT` | `-first-byte-timeout` | `30s` | Streams: the time to the response headers. 0 turns it off. |
+| `BACKEND_REQUEST_TIMEOUT` | `-request-timeout` | `300s` | Non-streamed requests: the full attempt. 0 turns it off. |
+| `BACKEND_STREAM_IDLE_TIMEOUT` | `-stream-idle-timeout` | `30s` | Streams: the longest time with no bytes. 0 turns it off. |
 | `PREFIX_HASH_KEY_BYTES` | `-prefix-bytes` | `512` | |
 | `PREFIX_HASH_LOAD_FACTOR` | `-load-factor` | `1.25` | The value c of bounded loads. |
 | `SHUTDOWN_TIMEOUT` | `-shutdown-timeout` | `30s` | The grace period on SIGTERM. Set the `terminationGracePeriodSeconds` of the pod to a higher value. |
@@ -293,7 +345,7 @@ Durations use Go syntax (`500ms`, `3m`). If a value is incorrect, the router sto
 **Timeouts.**
 
 - `ReadHeaderTimeout` is 10s. It gives protection against clients that send headers slowly.
-- There is no `WriteTimeout` and no backend `ResponseHeaderTimeout`. A non-streamed completion sends its headers only at the end of generation, which can take minutes. The context of the client limits each request.
+- There is no `WriteTimeout` and no transport `ResponseHeaderTimeout`. These timeouts apply to all requests in the same way. A non-streamed completion sends its headers only at the end of generation, which can take minutes. The router sets the backend timeouts for each attempt instead (section 5a).
 - The transport keeps a maximum of 128 idle connections for each backend. With the Go default of 2, the router opens a new TCP connection for most requests at high load.
 
 ## 10. Alternatives
@@ -331,8 +383,8 @@ With `ReverseProxy`, this logic goes into a transport, a body wrapper and `Modif
 
 | Level | What the tests examine |
 |---|---|
-| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation and a stress test of cancel against grant. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
-| Proxy tests (`httptest` backends) | No buffering: the backend makes one event at a time, and the test reads each event before it lets the backend make the next. Cancellation gets to the backend. Retries on 503 and on connection refused, with the same body. No retry on 400. No retry after the stream starts. 429 with `Retry-After`. The move to a different backend when a queue is full. Cold-start hold and timeout. `/internal/load` values. |
-| Integration test (`router/integration`) | The real router handler and three `fakellm` backends. Concurrent streams. A backend that stops during the run. Queue overflow. A hold during scale from zero. Client cancellation. |
+| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation, `Close` and `Open`, and stress tests of cancel against grant and of `Close` against `Release`. Ejection and removal wake the queued requests. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
+| Proxy tests (`httptest` backends) | No buffering: the backend makes one event at a time, and the test reads each event before it lets the backend make the next. Cancellation gets to the backend. Retries on 503 and on connection refused, with the same body. No retry on 400. No retry after the stream starts. 429 with `Retry-After`. The move to a different backend when a queue is full. Cold-start hold and timeout. `/internal/load` values. A backend that hangs: the first-byte timeout and the request timeout, then a retry on a different backend. A stream that stops after 2 tokens: abort after the stream-idle timeout, with no retry. Queued requests on an ejected backend: they complete on a different backend, or wait in the cold-start hold until a new backend appears. |
+| Integration test (`router/integration`) | The real router handler and three `fakellm` backends. Concurrent streams. A backend that stops during the run. A backend that hangs under load (it accepts requests, sends nothing and still passes `/health`): all 24 streams complete, and no slot is lost. Queue overflow. A hold during scale from zero. Client cancellation. |
 
 All tests run with `go test -race ./...`.

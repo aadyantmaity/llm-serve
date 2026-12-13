@@ -28,6 +28,44 @@ curl localhost:8000/metrics | grep ^router_
 
 For a real model server, set `BACKENDS` to the llama-server address (port 8080). For Kubernetes, set `BACKEND_DNS=llama-server-headless.llm-serve.svc.cluster.local:8080`. Do not set `BACKENDS` in that case.
 
+## Backend timeouts
+
+The router stops a backend attempt that takes too long. Change the limits with these environment variables:
+
+| Env | Default | Applies to | Meaning |
+|---|---|---|---|
+| `BACKEND_CONNECT_TIMEOUT` | `2s` | All requests | The TCP connect to the backend. |
+| `BACKEND_FIRST_BYTE_TIMEOUT` | `30s` | Streamed requests | The time to the response headers. |
+| `BACKEND_REQUEST_TIMEOUT` | `300s` | Non-streamed requests | The full attempt. |
+| `BACKEND_STREAM_IDLE_TIMEOUT` | `30s` | Streamed requests | The longest time with no bytes from the backend. |
+
+The value 0 turns off a timeout (not for the connect timeout). A timeout before the first byte ejects the backend, and the router retries on a different backend. A timeout after the first byte aborts the client connection. The metric `router_backend_timeouts_total{kind}` counts the timeouts. For the full rules, see section 5a of the design document.
+
+## Test the failure cases with the fake backend
+
+Use these `fakebackend` flags:
+
+| Flag | Result |
+|---|---|
+| `-hang` | The backend accepts completion requests and never answers. `/health` still returns 200. |
+| `-stall-after N` | A stream stops after N tokens. The connection stays open. |
+| `-fail-rate F` | The fraction F of the requests fail before the first token. |
+| `-startup-delay D` | `/health` returns 503 for the time D, as when llama-server loads the model. |
+
+To see the first-byte timeout and the retry, do these steps:
+
+1. Start one fake backend with `-hang` on port 8081.
+2. Start one normal fake backend on port 8082.
+3. Start the router with both backends and `BACKEND_FIRST_BYTE_TIMEOUT=2s`.
+4. Send two streamed requests.
+5. Read `router_backend_timeouts_total` and `router_retries_total` in `/metrics`.
+
+```sh
+go run ./cmd/fakebackend -addr :8081 -hang &
+go run ./cmd/fakebackend -addr :8082 &
+BACKENDS=http://localhost:8081,http://localhost:8082 BACKEND_FIRST_BYTE_TIMEOUT=2s go run ./cmd/router
+```
+
 ## Run the tests
 
 Run this command in the `router` directory:
