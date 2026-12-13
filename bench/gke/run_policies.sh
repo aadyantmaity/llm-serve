@@ -3,8 +3,14 @@
 #
 # Each (rate, policy, rep) cell:
 #   1. Set ROUTING_POLICY on the router (a rollout of the router).
-#   2. Delete the 3 llama-server pods and wait for 3 new ready pods
-#      (empty KV cache and prompt cache).
+#   2. COLD_CACHE=1: delete the 3 llama-server pods and wait for 3 new ready
+#      pods (empty KV cache and prompt cache). Approximately 40 s more for
+#      each cell.
+#      COLD_CACHE=0 (default): keep the pods. Each cell uses a new RUN_ID,
+#      and the first line of each session prompt contains it. Thus no
+#      prompt of a cell can match the cached prefix of an earlier cell.
+#      The tradeoff: the slots and the prompt cache of the pods are not
+#      empty, and the process is warm (page cache, allocator).
 #   3. Warmup: WARMUP_S of short prompts at 1 req/s (no session prefix).
 #   4. Measure: DURATION_S of session arrivals at RATE sessions/s.
 # The scaler must be stopped (replicas 0), so that the replica count stays 3.
@@ -24,6 +30,7 @@ MAX_TOKENS=${MAX_TOKENS:-32}
 # A session takes about 2 min on one e2 thread. 300 s lets the sessions that
 # start near the end complete, so k6 does not count them as errors.
 GRACEFUL_S=${GRACEFUL_S:-300}
+COLD_CACHE=${COLD_CACHE:-0}
 CSV=${CSV:-$RESULTS/policies.csv}
 OUT=${OUT:-$BENCH/out/gke/policies/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
@@ -38,18 +45,24 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
       id="rate$rate-$policy-rep$rep"
       log "policies $id"
       set_policy "$policy"
-      fresh_llama $N_SERVERS
+      if [[ $COLD_CACHE == 1 ]]; then
+        fresh_llama $N_SERVERS
+      else
+        k scale deploy/llama-server --replicas=$N_SERVERS >/dev/null
+        k rollout status deploy/llama-server --timeout=600s >/dev/null
+        wait_router_healthy $N_SERVERS 300
+      fi
       k6_job "$OUT/$id.warmup" WORKLOAD=short RATE=1 DURATION_S="$WARMUP_S" MAX_TOKENS=16
       ensure_pf
       scrape "$ROUTER/metrics" "$OUT/$id.before.prom"
       k6_job "$OUT/$id" WORKLOAD=sessions STREAM=1 RATE="$rate" THINK_S="$THINK_S" \
-        MAX_TOKENS="$MAX_TOKENS" DURATION_S="$DURATION_S" GRACEFUL_S="$GRACEFUL_S" RUN_ID="$id"
+        MAX_TOKENS="$MAX_TOKENS" DURATION_S="$DURATION_S" GRACEFUL_S="$GRACEFUL_S" RUN_ID="$id-$(date +%s)"
       ensure_pf
       scrape "$ROUTER/metrics" "$OUT/$id.after.prom"
       "$PY" "$BENCH/summarize.py" --csv "$CSV" --summary "$OUT/$id.json" \
         --prom-before "$OUT/$id.before.prom" --prom-after "$OUT/$id.after.prom" \
         --set policy="$policy" --set rate_sessions_per_s="$rate" \
-        --set offered_req_per_s="$("$PY" -c "print($rate*4)")" --set rep="$rep"
+        --set offered_req_per_s="$("$PY" -c "print($rate*4)")" --set rep="$rep" --set cold_cache="$COLD_CACHE"
     done
   done
 done
