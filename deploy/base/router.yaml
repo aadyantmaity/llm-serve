@@ -33,6 +33,11 @@ spec:
             # on a new node (about 1-2 min on GKE). See deploy.md.
             - {name: COLD_START_TIMEOUT, value: 180s}
             - {name: SHUTDOWN_TIMEOUT, value: 30s}
+            # A stream can be silent during the prefill of a long prompt. On
+            # one e2 thread, with 4 slots that prefill session prompts at the
+            # same time, the prefill took more than the 30 s default, and the
+            # router cut 7 healthy streams (GKE run, 2026-12-13).
+            - {name: BACKEND_STREAM_IDLE_TIMEOUT, value: 180s}
           resources:
             # No CPU limit: a throttled proxy adds latency to every token.
             requests: {cpu: 200m, memory: 64Mi}
