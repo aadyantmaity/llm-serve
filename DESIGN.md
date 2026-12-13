@@ -819,11 +819,36 @@ Other choices:
 
 ## 6. Failure modes
 
-This section is not written yet.
+| What fails | What happens | How we see it |
+|---|---|---|
+| A model server stops (crash, pod deleted, OOM kill) | Streams that started on it stop without `[DONE]`; the client sees a reset. Queued and new requests get a connection error, and the router retries them on a different backend. Passive ejection removes the backend immediately. The Deployment starts a new pod. | `router_backend_healthy{backend}` = 0, `router_retries_total{reason="connect"}`, `kube_pod_container_status_restarts`, router log "backend ejected" |
+| A model server does not answer (it accepts TCP, but sends nothing) | Two probe timeouts (2 s) remove it from the routing set. Requests that already run on it wait until the client stops, because the router has no backend response timeout. The liveness probe restarts it after approximately 30 s. | `router_backend_healthy` = 0, TTFB and duration increase, liveness restarts |
+| A model server loads the model (503) | The router retries the request on a different backend. The active check keeps the backend out of the routing set until it returns 200. | `router_retries_total{reason="status_503"}` |
+| All model servers are down, or there are 0 replicas | The router holds the requests for a maximum of 180 s. The scaler sees demand at 0 replicas and sets 1 replica. If no backend is ready in time, the client gets 503. | `router_waiting_for_backend`, `router_rejected_total{reason="cold_start_timeout"}`, `scaler_decisions_total{reason="cold_start"}` |
+| Overload (more requests than the slots and queues can hold) | The router returns 429 with `Retry-After: 1`. After 10 s of high demand, the scaler adds up to 2 replicas. | `router_rejected_total{reason="queue_full"}`, `router_backend_queue_depth`, `scaler_decisions_total{reason="high_load"}` |
+| A model server fails during a stream | The router cannot retry. It aborts the client connection, so that the partial answer does not look complete. | `router_requests_total` with status 200 and a short duration, router log "backend failed after the response started" |
+| A llama node stops, or Google stops a Spot VM (30 s notice) | The pods on the node stop. `preStop: sleep 15` gives running requests time to complete. The new pod needs a new node, so the next requests can wait in the cold-start hold. | Node events, `router_backend_healthy`, `router_waiting_for_backend` |
+| No capacity for a new pod (Spot not available, 4 nodes reached) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
+| The router stops | The full service stops (one replica). Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
+| The scaler stops | No autoscaling. The cluster keeps its size. At 0 replicas, requests wait 180 s and then get 503. | `up{job="scaler"}` = 0, no `scaler_decisions_total` increase |
+| The Kubernetes API fails, or a write gets Conflict | Read error: the scaler skips the tick. Write error: the next tick reads the state again and decides again. | `scaler_kube_api_errors_total`, scaler log |
+| A DNS error | The router keeps the last backend list. "No such host" means 0 pods and gives an empty list. | Router log "dns lookup failed" |
+| The client disconnects | The router cancels the backend request. The model server stops the generation. A queued or held request leaves immediately. | `router_requests_total{status="499"}` |
+| The prompt is too long for a slot (more than 2048 tokens) | llama-server returns 400. The router sends it to the client without a retry. | `router_requests_total{status="400"}` |
+| The prompt cache uses too much RAM | The default `--cache-ram` is 8 GiB, which can cause an OOM kill in a 2 GiB pod. The image sets 512 MiB. | Container OOM events |
+| A person adds `replicas` to the `llama-server` manifest | Each `kubectl apply` sets the count back. The scaler corrects it at the next tick. | `scaler_scale_events_total` after each deploy |
 
 ## 7. Differences between the documents and the code
 
-This section is not written yet.
+We compared the design documents with the code. Where they are different, the code is correct. These are the differences:
+
+| # | Document | What the document says | What the code does |
+|---|---|---|---|
+| 1 | [docs/CONTRACT.md](docs/CONTRACT.md), Scaler | "When `waiting_for_backend` is more than 0 and there are 0 replicas, the scaler sets 1 replica." | The scaler sets 1 replica when the total demand (`queued + inflight + waiting_for_backend`) is more than 0 at 0 replicas (`scaler/internal/policy/policy.go`). The result is almost always the same, because at 0 replicas only held requests remain. |
+| 2 | [docs/design/router.md](docs/design/router.md), section 5 | Lists the retry failures, but does not give the non-streamed case. | For a non-streamed request, llama-server sends the headers after the full generation. A model server failure during generation is a "connect" failure, so the router retries the full request and ejects the backend (`router/internal/proxy/server.go`). |
+| 3 | `deploy/cloudbuild.yaml` and [docs/design/deploy.md](docs/design/deploy.md), "Images and Cloud Build" | BuildKit is necessary because the Dockerfiles use cache mounts. | Only `docker/scaler/Dockerfile` uses `RUN --mount=type=cache`. BuildKit is still necessary for `--platform=$BUILDPLATFORM` and the per-Dockerfile `.dockerignore` files. |
+| 4 | [docs/design/model-server.md](docs/design/model-server.md), "Configuration" | "The Kubernetes manifest will set the same variables." | The manifest sets `LLAMA_ARG_THREADS`, `LLAMA_ARG_N_PARALLEL`, `LLAMA_ARG_CTX_SIZE` and `LLAMA_ARG_ENDPOINT_METRICS`. The other values (`CONT_BATCHING`, `KV_UNIFIED`, `CACHE_RAM`) come from the image `ENV`. We changed the sentence to the present tense. |
+| 5 | [docs/design/router.md](docs/design/router.md), section 3 and section 10 | Each router replica balances its own share, and the hash ring is the same in all replicas. | Correct for routing. But the scaler reads `/internal/load` from one router through the Service. With two router replicas, the scaler sees only part of the demand. Thus `deploy/base/router.yaml` has exactly one replica. |
 
 ## 8. Known limitations
 
