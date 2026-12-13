@@ -145,12 +145,14 @@ up: check-quota ## Create the GKE cluster (asks for confirmation; prints the cos
 	  --disk-type pd-balanced --disk-size $(DISK_GB) \
 	  --logging SYSTEM --monitoring SYSTEM \
 	  --autoscaling-profile optimize-utilization \
+	  --enable-image-streaming \
 	  --max-surge-upgrade 0 --max-unavailable-upgrade 1
 	$(GCLOUD) container node-pools create llama --cluster $(CLUSTER) --zone $(ZONE) \
 	  --machine-type $(LLAMA_MACHINE) $(SPOT_FLAG) \
 	  --num-nodes 0 --enable-autoscaling --min-nodes 0 --max-nodes $(LLAMA_MAX_NODES) \
 	  --node-taints workload=llama:NoSchedule \
 	  --disk-type pd-balanced --disk-size $(DISK_GB) \
+	  --enable-image-streaming \
 	  --max-surge-upgrade 0 --max-unavailable-upgrade 1
 	@# Writes the credentials to ~/.kube/config, never into this repository.
 	$(GCLOUD) container clusters get-credentials $(CLUSTER) --zone $(ZONE)
