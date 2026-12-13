@@ -3,7 +3,7 @@
 #
 # What it does:
 #   1. Creates a kind cluster, the llm-serve namespace, the scaler RBAC from
-#      deploy/scaler-rbac.yaml and a dummy llama-server Deployment (pause
+#      deploy/base/scaler-rbac.yaml and a dummy llama-server Deployment (pause
 #      image, 0 replicas).
 #   2. Builds a kubeconfig that authenticates AS the scaler ServiceAccount, so
 #      the run also proves the Role grants enough (and the test below proves
@@ -43,7 +43,7 @@ kctl() { kubectl --context "kind-$CLUSTER" "$@"; }
 log "creating kind cluster $CLUSTER"
 kind create cluster --name "$CLUSTER" --wait 120s >/dev/null
 kctl create namespace "$NS" >/dev/null
-kctl apply -f "$ROOT/deploy/scaler-rbac.yaml" >/dev/null
+kctl apply -f "$ROOT/deploy/base/scaler-rbac.yaml" >/dev/null
 kctl apply -f - >/dev/null <<EOF
 apiVersion: apps/v1
 kind: Deployment

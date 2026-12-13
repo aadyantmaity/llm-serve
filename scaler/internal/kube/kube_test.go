@@ -101,7 +101,7 @@ func TestSetReplicas(t *testing.T) {
 }
 
 // TestUsesScaleSubresource checks we only touch deployments/scale, which is
-// what the RBAC Role in deploy/scaler-rbac.yaml grants.
+// what the RBAC Role in deploy/base/scaler-rbac.yaml grants.
 func TestUsesScaleSubresource(t *testing.T) {
 	c := newClient(deployment(1))
 	a := NewActuator(c, ns, name)

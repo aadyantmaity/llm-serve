@@ -239,7 +239,7 @@ If that is not available, it uses a kubeconfig (`KUBECONFIG` or `~/.kube/config`
 
 ## RBAC: least privilege
 
-`deploy/scaler-rbac.yaml` contains a ServiceAccount `scaler`, a Role and a RoleBinding in `llm-serve`:
+`deploy/base/scaler-rbac.yaml` contains a ServiceAccount `scaler`, a Role and a RoleBinding in `llm-serve`:
 
 | apiGroup | resource | resourceNames | verbs |
 |---|---|---|---|
@@ -389,7 +389,7 @@ The `internal/controller` tests include these items:
 `scaler/e2e/kind.sh` does these steps:
 
 1. It creates a kind cluster `llm-serve-test`.
-2. It applies the namespace and `deploy/scaler-rbac.yaml`.
+2. It applies the namespace and `deploy/base/scaler-rbac.yaml`.
 3. It applies a dummy `llama-server` Deployment (`pause` image, 0 replicas).
 4. It checks RBAC with `auth can-i`.
 5. It runs the scaler on the host **as the scaler ServiceAccount**, against `cmd/fakeload`.
