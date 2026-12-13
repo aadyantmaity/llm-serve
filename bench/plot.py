@@ -110,21 +110,24 @@ def plot_failure(res):
                              gridspec_kw={"height_ratios": [2, 1.2, 1]})
     for i, r in enumerate(reps):
         sub = df[df["rep"] == r]
-        axes[0].step(sub["t_s"], sub["n_ok"], where="post", color=SERIES[i % 4], linewidth=1.2, label=f"run {r}")
+        # 5-second windows: at ~1 req/s, per-second counts are mostly 0, 1 or 2 and hide the trend.
+        win = sub.assign(w=sub["t_s"] // 5 * 5).groupby("w")["n_ok"].sum() / 5
+        axes[0].step(win.index, win.values, where="post", color=SERIES[i % 4], linewidth=1.5, label=f"run {r}")
         axes[2].step(sub["t_s"], pd.to_numeric(sub["healthy_backends"], errors="coerce"), where="post",
                      color=SERIES[i % 4], linewidth=1.2)
     failed = df.groupby("t_s")["failed"].sum()
     axes[1].bar(failed.index, failed.values, width=0.9, align="edge", color="#ec4647")  # bin [t, t+1)
-    axes[0].set_ylabel("OK responses/s")
+    axes[0].set_ylabel("OK responses/s\n(5 s windows)")
     axes[1].set_ylabel(f"Failed requests\n(sum of {len(reps)} runs)")
     axes[2].set_ylabel("Healthy\nbackends")
     axes[2].set_xlabel("Time since load start (s)")
     axes[2].yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(integer=True))
     for ax in axes:
         ax.axvspan(kill, restart, color="#999999", alpha=0.12, linewidth=0)
+    axes[0].set_ylim(0, axes[0].get_ylim()[1] * 1.15)
     axes[0].text(kill, axes[0].get_ylim()[1], " server killed", color=TEXT2, va="top", fontsize=8)
     axes[0].text(restart, axes[0].get_ylim()[1], " restarted", color=TEXT2, va="top", fontsize=8)
-    axes[0].legend(loc="lower left", ncol=len(reps))
+    axes[0].legend(loc="lower right", ncol=len(reps))
     note(fig, "Grey band: one of the llama-servers is down (SIGKILL until restart). Steady arrival rate through the router.")
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     fig.savefig(res / "failure.png")

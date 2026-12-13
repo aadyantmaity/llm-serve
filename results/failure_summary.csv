@@ -1,0 +1,4 @@
+rep,kill_s,restart_s,requests,ok,rejected_429,failed,failed_aborted_streams,failed_pct,last_failure_after_kill_s,ejected_after_kill_s,rejoined_after_restart_s,router_retries,ttft_p50_before_ms,ttft_p99_before_ms,ttft_p50_degraded_ms,ttft_p99_degraded_ms,ttft_p50_after_ms,ttft_p99_after_ms
+1,40.053,80.107,121,120,0,1,0,0.826,0.012,2.087,1.18,0,125.782,161.717,95.954,165.21,135.223,221.893
+2,40.242,80.39,120,119,0,1,1,0.833,0.049,1.915,1.921,1,343.279,932.655,195.089,534.836,229.937,691.073
+3,40.06,80.135,121,120,0,1,1,0.826,0.019,2.091,1.164,0,133.815,188.2,112.191,172.718,111.475,164.448
