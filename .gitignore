@@ -16,3 +16,6 @@ kubeconfig*
 __pycache__/
 .venv/
 .DS_Store
+
+# Claude Code local settings
+.claude/
