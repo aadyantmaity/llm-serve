@@ -705,8 +705,11 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 **Why.**
 
 - The GCP account is a free trial. It allows 8 vCPUs at the same time, and it has 300 USD of credits that expire on 2027-03-14. A budget alert at 50 USD each month shows the spend.
-- `make up` runs `check-vcpu` first. It refuses a configuration with more than 8 vCPUs.
-- Both pools use `--max-surge-upgrade 0 --max-unavailable-upgrade 1`. A surge node during an upgrade would be more than 8 vCPUs.
+- The project quotas: 8 E2 vCPUs, 250 GB of SSD disk and 4 external IP addresses. The maximum configuration (4 nodes) uses 8 vCPUs, 160 GB and 4 addresses.
+- `make up` runs `check-quota` first. It refuses a configuration above one of these quotas.
+- Each node has a 40 GB pd-balanced disk. The GKE default (100 GB) would need 400 GB for 4 nodes.
+- No address is free for a LoadBalancer. Thus the router Service is ClusterIP. GKE benchmarks run k6 as a Job in the cluster (`make k6-gke`), because a port-forward would be the bottleneck.
+- Both pools use `--max-surge-upgrade 0 --max-unavailable-upgrade 1`. A surge node during an upgrade would go above the vCPU, disk and address quotas.
 - The scaler `MAX_REPLICAS` is 3, equal to the maximum number of llama nodes.
 - Some pods must always run: the GKE system pods, the router and the scaler. The router must hold requests at 0 replicas, and the scaler must see them.
 - The llama nodes cost money only when a model server runs.
@@ -725,7 +728,7 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 
 Each node also costs approximately 0.01 USD/h for its disk and its IP address. The GKE free tier credit pays the cluster fee of one zonal cluster. **Run `make down` at the end of every session.**
 
-**Spot.** `make up SPOT=1` puts the llama pool on Spot VMs. `SPOT` is 0 by default, because Spot on a free-trial account is not verified. Spot VMs cost approximately 60 to 70% less. Google can stop a Spot VM with 30 s of notice. The model servers have no state, so a preemption loses only the running requests. The router and the scaler never use Spot, because the full service stops without them. Use on-demand VMs for latency benchmarks.
+**Spot.** `make up SPOT=1` puts the llama pool on Spot VMs. `SPOT` is 0 by default, because the project has a `PREEMPTIBLE_CPUS` quota of 0. Spot VMs possibly cannot start, and `make up SPOT=1` prints a warning. Spot VMs cost approximately 60 to 70% less. Google can stop a Spot VM with 30 s of notice. The model servers have no state, so a preemption loses only the running requests. The router and the scaler never use Spot, because the full service stops without them. Use on-demand VMs for latency benchmarks.
 
 **Alternatives considered.**
 

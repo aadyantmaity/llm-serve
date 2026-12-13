@@ -15,6 +15,7 @@ For the names, ports and environment variables, refer to [CONTRACT.md](../CONTRA
 | `.gcloudignore` | The list of files that `make push` uploads to Cloud Build |
 | `Makefile` | One entry point for all targets. Run `make help`. |
 | `scripts/kind-coldstart.sh`, `scripts/kind-load.sh` | The cold-start measurement and the load generator for kind |
+| `deploy/k6/job.yaml` | The in-cluster k6 Job for GKE benchmarks (`make k6-gke`) |
 
 ## Docker compose
 
@@ -187,20 +188,64 @@ The taint keeps all other pods off the llama nodes. Thus the autoscaler can remo
 
 `make up` sets `--autoscaling-profile optimize-utilization`. With this profile, the cluster autoscaler removes empty nodes faster than with the default profile (10 minutes).
 
-### Free-trial limits
+### Free-trial limits and project quotas
 
-The billing account is a GCP free trial.
+The billing account is a GCP free trial. We read the quotas of the project `llm-serving-517618` on 2026-12-13.
 
-| Limit | Effect on the design |
-|---|---|
-| A maximum of 8 vCPUs at the same time | 1 system node (2 vCPU) and a maximum of 3 llama nodes (6 vCPU). `make up` runs `check-vcpu` first. It refuses a configuration with more than 8 vCPUs (`VCPU_LIMIT`). |
-| 300 USD of credits. The credits expire on 2027-03-14. | All costs below come from the credits. A budget alert at 50 USD each month shows the spend before the credits are used. |
-| No GPUs | The GPU path (DESIGN.md, section 9) needs a paid account. |
-| Spot VMs | Not verified on a free-trial account. `SPOT` is 0 by default. |
+| Quota or limit | Value | Use at the maximum (1 system node + 3 llama nodes) | Effect on the design |
+|---|---|---|---|
+| `E2_CPUS` (us-west1) | 8 | 8 vCPUs | 1 system node (2 vCPUs) and a maximum of 3 llama nodes (2 vCPUs each). |
+| `CPUS_ALL_REGIONS` | 12 | 8 vCPUs | No effect. `E2_CPUS` is the lower limit. |
+| `SSD_TOTAL_GB` (us-west1) | 250 GB | 160 GB | Each node has a 40 GB pd-balanced boot disk. Refer to "Boot disks". |
+| `IN_USE_ADDRESSES` (us-west1) | 4 | 4 | Each node has one external IPv4 address. No address is free for a LoadBalancer. Refer to "Access and benchmarks". |
+| `PREEMPTIBLE_CPUS` | 0 | 0 | Spot VMs possibly cannot start. `SPOT` is 0 by default, and `make up SPOT=1` prints a warning. |
+| Credits | 300 USD, expire on 2027-03-14 | | All costs below come from the credits. A budget alert at 50 USD each month shows the spend before the credits are used. |
+| GPUs | not available | | The GPU path (DESIGN.md, section 9) needs a paid account. |
 
-**Node upgrades.** By default, GKE adds one extra node (a surge node) during a node upgrade. With 3 llama nodes, that node is the ninth vCPU pair, and the upgrade fails on the quota. Thus `make up` sets `--max-surge-upgrade 0 --max-unavailable-upgrade 1` on both pools. An upgrade then stops one node before it creates the new node.
+**The quota check.** `make up` runs `make check-quota` first. The target calculates the maximum use of the configuration and stops if one value is more than its quota:
+
+| Value | Calculation | Default | Make variable for the quota |
+|---|---|---|---|
+| vCPUs | system vCPUs + `LLAMA_MAX_NODES` × llama vCPUs | 2 + 3 × 2 = 8 | `VCPU_LIMIT` (8) |
+| SSD disk | (1 + `LLAMA_MAX_NODES`) × `DISK_GB` | 4 × 40 = 160 GB | `SSD_LIMIT_GB` (250) |
+| IP addresses | 1 + `LLAMA_MAX_NODES` | 4 | `IP_LIMIT` (4) |
+
+The 8-vCPU design uses the vCPU quota and the address quota completely. Thus the configuration cannot have one more node.
+
+**Boot disks.** The GKE default boot disk is 100 GB pd-balanced. pd-balanced counts as SSD quota. Thus 4 nodes with the default disk need 400 GB, and the creation of the fourth node fails. `make up` sets `--disk-type pd-balanced --disk-size 40` on both pools (`DISK_GB=40`). 4 × 40 GB = 160 GB. 40 GB holds the node image, the llama-server image (approximately 1.2 GB unpacked) and the logs.
+
+**Node upgrades.** By default, GKE adds one extra node (a surge node) during a node upgrade. With 3 llama nodes, that node is a fifth node. It needs 2 more vCPUs, 40 GB more disk and a fifth IP address, and the upgrade fails on the quotas. Thus `make up` sets `--max-surge-upgrade 0 --max-unavailable-upgrade 1` on both pools. An upgrade then stops one node before it creates the new node.
 
 The scaler `MAX_REPLICAS` (3) must be equal to `LLAMA_MAX_NODES` (3). With more replicas than nodes, the extra pods stay Pending.
+
+### Access and benchmarks
+
+The 4 nodes use the 4 external IP addresses. Thus the router Service stays `ClusterIP`. Do not change it to `LoadBalancer`: a load balancer needs a fifth address.
+
+- **Access.** Use `kubectl -n llm-serve port-forward svc/router 8000:8000`.
+- **Benchmarks.** Do not send benchmark traffic through a port-forward. All requests then go through the API server and one tunnel, and that tunnel becomes the bottleneck.
+- **In-cluster k6.** `make k6-gke` runs `bench/k6/llm.js` as a Job in the cluster (`deploy/k6/job.yaml`). The Job sends requests to the router Service directly.
+
+How `make k6-gke` works:
+
+1. It deletes the earlier Job and the two ConfigMaps.
+2. It creates the ConfigMap `k6-script` from `bench/k6/llm.js` and `bench/workloads/{short,sessions}.json`. The Job mounts them in the same layout as `bench/`. Thus the script works without changes.
+3. It creates the ConfigMap `k6-env` from `K6_WORKLOAD`, `K6_SCENARIO`, `K6_RATE` and `K6_DURATION_S`.
+4. It starts the Job, waits for it, and prints the pod log. The log contains the JSON summary of the script (`SUMMARY_OUT=stdout`).
+
+Example: `make k6-gke K6_RATE=2 K6_DURATION_S=120 > summary.json`.
+
+Decisions for the Job:
+
+| Decision | Reason |
+|---|---|
+| The Makefile creates the ConfigMaps, not kustomize. | Kustomize cannot read files outside the kustomization directory. The bench files are in `bench/`. |
+| `kubectl create`, not `kubectl apply`, for the ConfigMap. | `apply` also copies the files (approximately 155 KB) into an annotation. The limit of all annotations is 256 KB. |
+| The Job runs on the system node. | It has no toleration for the llama taint. Thus k6 does not take CPU from a model server. Its request (0.5 CPU) fits next to the router. |
+| `backoffLimit: 0` | A failed benchmark must not run again without a person who sees it. |
+| `grafana/k6:2.4.0` | The same k6 version as the local benchmarks. |
+
+We did not run the Job on a cluster yet.
 
 ### Hourly cost
 
@@ -211,7 +256,7 @@ These are approximate us-west1 list prices. Verify them on the GCP pricing pages
 | GKE cluster fee (zonal Standard) | 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster for each billing account. | same |
 | `system` node, e2-standard-2 | 0.067 USD/h | not used |
 | `llama` node, e2-standard-2 | 0.067 USD/h | approximately 0.02 USD/h (the price changes) |
-| 30 GB pd-balanced disk, for each node | 0.004 USD/h | same |
+| 40 GB pd-balanced disk, for each node | 0.006 USD/h | same |
 | External IPv4 address, for each node | 0.005 USD/h | same |
 
 | State | On-demand | Spot llama pool |
@@ -231,7 +276,7 @@ These totals are the VM prices. Add approximately 0.01 USD/h for each node for i
 | Advantage | Disadvantage |
 |---|---|
 | Approximately 60 to 70% less cost for each llama node | Google can stop a Spot VM at any time, with 30 seconds of notice. |
-| | Spot VMs on a free-trial account are not verified. |
+| | The project has a `PREEMPTIBLE_CPUS` quota of 0. Spot VMs possibly cannot start. This is not verified. |
 | The workload has no state. A stopped pod loses only its running requests. | Spot capacity can be unavailable. Then the pod stays Pending. The router keeps requests for 180 s and then returns 503. |
 | | A preemption causes a cold start on a new node. |
 

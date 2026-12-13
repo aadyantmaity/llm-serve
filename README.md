@@ -155,7 +155,9 @@ make kind-down
 >
 > **Run `make down` at the end of every session.**
 
-The free trial allows a maximum of 8 vCPUs at the same time. The cluster uses 1 system node (2 vCPUs) and a maximum of 3 model nodes (2 vCPUs each). `make up` refuses a configuration with more than 8 vCPUs. A free-trial account cannot use GPUs.
+The free trial allows a maximum of 8 vCPUs at the same time. The cluster uses 1 system node (2 vCPUs) and a maximum of 3 model nodes (2 vCPUs each). The 4 nodes also use all 4 external IP addresses of the project. `make up` refuses a configuration above the project quotas. A free-trial account cannot use GPUs.
+
+The router has no external address. Use `kubectl port-forward` for access. For benchmarks on GKE, run k6 in the cluster: `make k6-gke K6_RATE=2`.
 
 **First-time setup.** Do these steps one time:
 
@@ -168,7 +170,7 @@ The free trial allows a maximum of 8 vCPUs at the same time. The cluster uses 1 
 gcloud auth login <your-account>
 gcloud config set project llm-serving-517618
 gcloud services enable container.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com
-make registry                   # also enables the APIs; it is safe to run again
+make registry                   # creates the repository; it does nothing if the repository exists
 ```
 
 **Each session:**
