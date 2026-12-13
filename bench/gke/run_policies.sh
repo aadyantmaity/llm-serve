@@ -33,17 +33,23 @@ GRACEFUL_S=${GRACEFUL_S:-300}
 COLD_CACHE=${COLD_CACHE:-0}
 CSV=${CSV:-$RESULTS/policies.csv}
 OUT=${OUT:-$BENCH/out/gke/policies/$(date +%Y%m%d-%H%M%S)}
+dry && OUT=$(mktemp -d) CSV=/dev/null
 mkdir -p "$OUT"
-[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || dry || rm -f "$CSV"
 
 ensure_script_cm
 np=${#POLICIES[@]}
+reps=(${REP_LIST:-$(seq 1 "$REPS")}); rates=($RATES)
+total=$(( ${#reps[@]} * ${#rates[@]} * np )); cell=0
 for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
   for rate in $RATES; do
     for kk in $(seq 0 $((np - 1))); do
       policy=${POLICIES[$(((kk + rep - 1) % np))]}
       id="rate$rate-$policy-rep$rep"
-      log "policies $id"
+      stop_now $((total - cell)) && break 3
+      cell=$((cell + 1))
+      log "policies $id (cell $cell of $total)"
+      dry && { k6_job "$OUT/$id"; continue; }
       set_policy "$policy"
       if [[ $COLD_CACHE == 1 ]]; then
         fresh_llama $N_SERVERS

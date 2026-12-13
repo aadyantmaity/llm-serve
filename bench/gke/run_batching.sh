@@ -21,8 +21,9 @@ CSV=${CSV:-$RESULTS/batching.csv}
 OUT=${OUT:-$BENCH/out/gke/batching/$(date +%Y%m%d-%H%M%S)}
 PF_LLAMA_PORT=28081
 LLAMA=http://127.0.0.1:$PF_LLAMA_PORT
+dry && OUT=$(mktemp -d) CSV=/dev/null
 mkdir -p "$OUT"
-[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || dry || rm -f "$CSV"
 
 LPF=""
 llama_pf() {
@@ -47,10 +48,21 @@ wait_idle() {
 }
 
 ensure_script_cm
+reps=(${REP_LIST:-$(seq 1 "$REPS")}); pars=($PARALLELS); rates=($RATES)
+total=$(( ${#reps[@]} * ${#pars[@]} * ${#rates[@]} )); cell=0
 for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
   for parallel in $PARALLELS; do
     ctx=$((parallel * CTX_PER_SLOT))
+    stop_now $((total - cell)) && break 2
     log "batching rep$rep parallel=$parallel ctx=$ctx"
+    if dry; then
+      for rate in $RATES; do
+        stop_now $((total - cell)) && break 3
+        cell=$((cell + 1)); log "batching rep$rep-p$parallel-rate$rate (cell $cell of $total)"
+        k6_job "$OUT/rep$rep-p$parallel-rate$rate"
+      done
+      continue
+    fi
     k scale deploy/llama-server --replicas=1 >/dev/null
     k set env deploy/llama-server LLAMA_ARG_N_PARALLEL="$parallel" LLAMA_ARG_CTX_SIZE="$ctx" >/dev/null
     # A new pod for each PARALLEL value, also when the env did not change.
@@ -65,6 +77,9 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
       DURATION_S="$WARMUP_S" MAX_TOKENS="$MAX_TOKENS"
     for rate in $RATES; do
       id="rep$rep-p$parallel-rate$rate"
+      stop_now $((total - cell)) && break 3
+      cell=$((cell + 1))
+      log "batching $id (cell $cell of $total)"
       wait_idle
       scrape "$LLAMA/metrics" "$OUT/$id.before.prom"
       k6_job "$OUT/$id" TARGET="http://$ip:8080" WORKLOAD=short STREAM=1 RATE="$rate" \
@@ -79,5 +94,5 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
   done
 done
 # Back to the deployed values.
-k set env deploy/llama-server LLAMA_ARG_N_PARALLEL=4 LLAMA_ARG_CTX_SIZE=8192 >/dev/null
+dry || k set env deploy/llama-server LLAMA_ARG_N_PARALLEL=4 LLAMA_ARG_CTX_SIZE=8192 >/dev/null
 log "wrote $CSV"

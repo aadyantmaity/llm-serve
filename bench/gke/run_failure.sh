@@ -22,14 +22,19 @@ MAX_TOKENS=${MAX_TOKENS:-64}
 CSV=${CSV:-$RESULTS/failure.csv}
 SUMMARY_CSV=${SUMMARY_CSV:-${CSV%.csv}_summary.csv}
 OUT=${OUT:-$BENCH/out/gke/failure/$(date +%Y%m%d-%H%M%S)}
+dry && OUT=$(mktemp -d) CSV=/dev/null SUMMARY_CSV=/dev/null
 mkdir -p "$OUT"
-[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV" "$SUMMARY_CSV"
+[[ "${APPEND:-0}" == 1 ]] || dry || rm -f "$CSV" "$SUMMARY_CSV"
 
 ensure_script_cm
 set_policy least-outstanding
-for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
+reps=(${REP_LIST:-$(seq 1 "$REPS")}); total=${#reps[@]}; cell=0
+for rep in "${reps[@]}"; do
   id="rep$rep"
-  log "failure $id"
+  stop_now $((total - cell)) && break
+  cell=$((cell + 1))
+  log "failure $id (cell $cell of $total)"
+  dry && { k6_job "$OUT/$id"; continue; }
   fresh_llama $N_SERVERS
   k6_job "$OUT/$id.warmup" WORKLOAD=short RATE="$RATE" DURATION_S=10 MAX_TOKENS="$MAX_TOKENS"
   ensure_pf

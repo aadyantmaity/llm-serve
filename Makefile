@@ -71,7 +71,7 @@ COMPOSE      := docker compose -f deploy/compose/compose.yaml $(if $(filter 1,$(
 .PHONY: help test llama-base images compose-up compose-down k8s-validate \
         kind-up kind-load kind-deploy kind-down \
         up check-quota down registry push deploy \
-        k6-gke bench-gke
+        k6-gke bench-gke bench-stop
 
 help: ## Show the targets
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -274,3 +274,7 @@ k6-gke: ## Run the bench k6 script as a Job in the cluster; prints the JSON summ
 
 bench-gke: ## Unattended GKE benchmark run; always ends with make down (SUITES=...)
 	bench/gke/run_all.sh
+
+bench-stop: ## Stop make bench-gke after the current cell (then plots and make down)
+	@touch bench/STOP
+	@echo "bench/STOP created. The current cell completes; the other cells and suites are skipped; make down runs."

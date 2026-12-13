@@ -23,6 +23,23 @@ export PYTHONPATH="$BENCH${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$RESULTS"
 
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+
+# ---- stop file and dry run ---------------------------------------------------------
+# bench/STOP (make bench-stop): each runner checks it at the start of each
+# cell. The cell that runs completes and writes its row; the remaining cells
+# are skipped. make bench-gke then skips the remaining suites, makes the
+# plots and runs make down.
+STOP_FILE=${STOP_FILE:-$BENCH/STOP}
+# stop_now N: true (and one log line) if the STOP file exists. N = the cells
+# that the runner skips.
+stop_now() {
+  [[ -f $STOP_FILE ]] || return 1
+  log "STOP file found: skipping $1 remaining cells"
+  return 0
+}
+# DRY_RUN=1: no cluster calls. Each runner only prints its cells (and sleeps
+# DRY_CELL_S for each one). Use it to test the cell loops and the stop file.
+dry() { [[ ${DRY_RUN:-0} == 1 ]]; }
 k() { kubectl --context "$CTX" -n llm-serve "$@"; }
 now_ms() { "$PY" -c 'import time; print(int(time.time()*1000))'; }
 
@@ -104,13 +121,31 @@ k6_job() {
   k delete configmap k6-env --ignore-not-found >/dev/null
   k create configmap k6-env "${lits[@]}" >/dev/null
   k apply -f "$ROOT/deploy/k6/job.yaml" >/dev/null
-  # Wait for the end: complete or failed.
-  local deadline=$(( $(date +%s) + 900 ))
+  # Wait for the end (complete or failed) in short steps, with one progress
+  # line each 30 s, so that a person or an agent that reads the log sees
+  # that the run continues.
+  local start; start=$(date +%s)
+  local deadline=$(( start + 900 )) n=0
   while (( $(date +%s) < deadline )); do
     local s; s=$(k get job k6 -o jsonpath='{.status.succeeded}{"/"}{.status.failed}' 2>/dev/null || echo "/")
     [[ $s == 1/* || $s == */1 ]] && break
+    n=$((n + 1)); (( n % 15 == 0 )) && log "  k6 job $(basename "$out"): running for $(( $(date +%s) - start )) s"
     sleep 2
   done
   k logs job/k6 >"$out.log" 2>&1 || true
   "$PY" "$GKE_DIR/split_log.py" "$out.log" "$out.json" "$out.raw.csv.gz"
 }
+
+# In a dry run, the cluster helpers do nothing.
+if dry; then
+  log "DRY_RUN=1: no cluster calls; each cell only prints its name"
+  k() { :; }
+  ensure_pf() { :; }
+  stop_pf() { :; }
+  ensure_script_cm() { :; }
+  set_policy() { :; }
+  fresh_llama() { :; }
+  wait_router_healthy() { :; }
+  scrape() { :; }
+  k6_job() { log "  dry k6 job: $(basename "$1")"; sleep "${DRY_CELL_S:-0}"; }
+fi

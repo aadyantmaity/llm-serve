@@ -19,3 +19,5 @@ __pycache__/
 
 # Claude Code local settings
 .claude/
+# make bench-stop: a stop request for make bench-gke, never committed
+bench/STOP

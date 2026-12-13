@@ -22,8 +22,9 @@ ZONE=${ZONE:-us-west1-a}
 CLUSTER=${CLUSTER:-llm-serve}
 CSV=${CSV:-$RESULTS/coldstart.csv}
 OUT=${OUT:-$BENCH/out/gke/coldstart/$(date +%Y%m%d-%H%M%S)}
+dry && OUT=$(mktemp -d) CSV=/dev/null
 mkdir -p "$OUT"
-[[ "${APPEND:-0}" == 1 ]] || rm -f "$CSV"
+[[ "${APPEND:-0}" == 1 ]] || dry || rm -f "$CSV"
 [[ -f $CSV ]] || echo "run,kind,start_utc,ttfb_s,total_s,http_code,scaler_decision_s,node_created_s,node_ready_s,pod_scheduled_s,image_pull_s,container_started_s,pod_ready_s,node_name" >"$CSV"
 
 llama_nodes() { kubectl --context "$CTX" get nodes -l cloud.google.com/gke-nodepool=llama --no-headers 2>/dev/null | grep -c . || true; }
@@ -75,8 +76,12 @@ one_run() {
   tail -1 "$CSV" >&2
 }
 
+kinds=($KINDS); total=$(( RUNS * ${#kinds[@]} )); cell=0
 for run in $(seq 1 "$RUNS"); do
   for kind in $KINDS; do
+    stop_now $((total - cell)) && break 2
+    cell=$((cell + 1))
+    if dry; then log "coldstart run $run $kind (cell $cell of $total)"; k6_job "$OUT/run$run-$kind"; continue; fi
     if [[ $kind == cold_node ]]; then
       log "run $run: 0 replicas and 0 llama nodes"
       wait_zero_replicas

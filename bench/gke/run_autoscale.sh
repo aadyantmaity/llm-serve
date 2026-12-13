@@ -21,6 +21,13 @@ CSV=${CSV:-$RESULTS/autoscale.csv}
 OUT=${OUT:-$BENCH/out/gke/autoscale/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
 
+if dry; then
+  log "autoscale: 1 cell (ramp for $DURATION_S s, then $POST_S s without load)"
+  stop_now 1 && exit 0
+  k6_job "$OUT/k6"
+  exit 0
+fi
+stop_now 1 && exit 0
 ensure_script_cm
 ensure_pf
 [[ $(k get deploy llama-server -o jsonpath='{.spec.replicas}') == 0 ]] || { log "llama-server must have 0 replicas"; exit 1; }
@@ -52,7 +59,12 @@ sampler=$!
 k6_job "$OUT/k6" WORKLOAD=short STREAM=1 SCENARIO=ramp RATE="$RATE" DURATION_S="$DURATION_S" \
   GRACEFUL_S=120 MAX_TOKENS="$MAX_TOKENS" RUN_ID=autoscale K6_OUT=csv=/dev/stdout K6_CSV_TIME_FORMAT=unix_milli
 log "load ended; observing the scale-down for $POST_S s"
-sleep "$POST_S"
+# Short steps: a STOP file ends the observation early (the data so far stays).
+end=$(( $(date +%s) + POST_S ))
+while (( $(date +%s) < end )); do
+  [[ -f $STOP_FILE ]] && { log "STOP file found: ending the scale-down observation early"; break; }
+  sleep 5
+done
 kill "$sampler" 2>/dev/null || true
 k logs deploy/scaler --since=1h >"$OUT/scaler.log" 2>&1 || true
 "$PY" "$GKE_DIR/autoscale.py" "$samples" "$OUT/k6.raw.csv.gz" "$CSV"
