@@ -184,7 +184,7 @@ What the numbers show:
 - The min..max range is not a confidence interval.
 - k6 runs on the system node, next to the router. At these rates, k6 uses little CPU.
 - The failure analysis joins the k6 times (clock of the k6 pod) and the router samples (clock of the laptop). Both use NTP. We did not correct the difference.
-- The policy runner stopped once with SIGTERM (not from the test). We ran the 3 missing cells (rate 3/min, repetition 3) again and added them to the CSV.
+- The coordinator stopped the policy runner during the run (at 21:55 UTC), because only 2 repetitions were planned. We ran the 3 missing cells (rate 3/min, repetition 3) again and added them to the CSV. Thus the policy results have 3 repetitions.
 
 ## Cost of the run
 
