@@ -9,9 +9,9 @@
 #   1. Start N fresh llama-servers. Fresh = empty KV cache and empty prompt cache,
 #      so no cell can profit from the cache of an earlier cell.
 #   2. Start the router with the policy.
-#   3. Warmup: WARMUP_S of sessions with a different RUN_ID. These warm the
-#      processes (page cache, allocator, thread pools) but share no prefix with
-#      the measured sessions.
+#   3. Warmup: WARMUP_S of short independent prompts at 1 req/s. They warm the
+#      processes (page cache, allocator, thread pools) but leave no session
+#      prefix in any cache.
 #   4. Measure: DURATION_S of session arrivals at RATE sessions/s.
 #   5. Stop everything.
 # The policy order rotates with the repetition, so a slow drift of the machine
@@ -19,7 +19,7 @@
 source "$(dirname "$0")/lib.sh"
 
 N_SERVERS=${N_SERVERS:-3}
-THREADS=${THREADS:-2}          # per server; N_SERVERS*THREADS stays below the core count
+THREADS=${THREADS:-1}          # per server; 3 x 1 fits the 4 performance cores of the M4
 PARALLEL=${PARALLEL:-4}        # llama-server slots = router max-inflight per backend
 CTX=${CTX:-8192}               # 2048 tokens per slot
 MAX_QUEUE=${MAX_QUEUE:-16}
@@ -27,7 +27,7 @@ POLICIES=(${POLICIES:-round-robin least-outstanding prefix-hash})
 RATES=${RATES:-"0.1 0.2 0.3"}  # sessions per second; one session = 4 requests
 REPS=${REPS:-3}
 DURATION_S=${DURATION_S:-60}
-WARMUP_S=${WARMUP_S:-10}
+WARMUP_S=${WARMUP_S:-8}
 THINK_S=${THINK_S:-1}
 MAX_TOKENS=${MAX_TOKENS:-32}
 CSV=${CSV:-$RESULTS/policies.csv}
@@ -62,7 +62,10 @@ for rep in $(seq 1 "$REPS"); do
 
       common=(-e TARGET="http://127.0.0.1:$ROUTER_PORT" -e WORKLOAD=sessions -e STREAM=1
               -e RATE="$rate" -e THINK_S="$THINK_S" -e MAX_TOKENS="$MAX_TOKENS")
-      k6_run "$OUT/$id.warmup.json" "$OUT/$id.warmup.log" "${common[@]}" -e DURATION_S="$WARMUP_S" -e RUN_ID="warm$rep"
+      # Warmup with short independent prompts: it touches the model on each server
+      # but leaves no session prefix in any cache.
+      k6_run "$OUT/$id.warmup.json" "$OUT/$id.warmup.log" -e TARGET="http://127.0.0.1:$ROUTER_PORT" \
+        -e WORKLOAD=short -e RATE=1 -e DURATION_S="$WARMUP_S" -e MAX_TOKENS=16
       scrape "http://127.0.0.1:$ROUTER_PORT/metrics" "$OUT/$id.before.prom"
       k6_run "$OUT/$id.json" "$OUT/$id.log" "${common[@]}" -e DURATION_S="$DURATION_S" -e RUN_ID="$id"
       scrape "http://127.0.0.1:$ROUTER_PORT/metrics" "$OUT/$id.after.prom"

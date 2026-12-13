@@ -16,6 +16,8 @@
 //   SPIKE_MULT    spike height as a multiple of RATE               (4)
 //   RUN_ID        text in the unique session header; use a new value for each run so that
 //                 no run can hit the KV cache of an earlier run    (random)
+//   GRACEFUL_S    after the arrival phase, wait this long for running iterations;
+//                 k6 then stops the rest (they appear in no metric)   (120 sessions, 60 short)
 //   MAX_VUS       upper limit of concurrent iterations             (300)
 //   PRE_VUS       VUs created before the start; more are added on demand, but
 //                 slowly, so a low value can cause dropped iterations (50)
@@ -27,12 +29,16 @@
 // iterations on schedule whether or not earlier ones finished, like real users do.
 // If k6 has no free VU, it drops the iteration and counts it in dropped_iterations.
 //
-// TTFT: with "stream": true, llama-server sends the HTTP status line and headers only
-// together with the first token (it waits for the first result so that it can still
-// answer 4xx as JSON). The router copies the backend headers only when they arrive.
-// So k6's http_req_waiting (request sent -> first response byte) is the client-side
-// time to first token. bench/README.md explains this and the cross-check against the
-// router's Prometheus histogram.
+// TTFT: k6 reads the whole response before the script sees it, so it cannot time
+// the first SSE event. llama-server b13235 also sends the HTTP headers at once
+// (~3 ms, before prefill), so http_req_waiting is NOT the time to first token.
+// We use the server's own split instead: timings.predicted_ms is the time from the
+// first token to the last token, so
+//     TTFT = e2e (client) - predicted_ms (server)
+// This keeps the client view (network, router, queue, prefill) and needs no stream
+// parsing. Backends without timings (fakebackend) fall back to http_req_waiting;
+// fakebackend sends its headers together with the first token, so that is correct
+// there. bench/README.md has the details and the cross-check with the router histogram.
 import http from 'k6/http';
 import { sleep } from 'k6';
 import exec from 'k6/execution';
@@ -50,6 +56,7 @@ const THINK_S = parseFloat(__ENV.THINK_S || '1');
 const SPIKE_MULT = parseFloat(__ENV.SPIKE_MULT || '4');
 const RUN_ID = __ENV.RUN_ID || Math.random().toString(36).slice(2, 8);
 const MAX_VUS = parseInt(__ENV.MAX_VUS || '300', 10);
+const GRACEFUL_S = parseInt(__ENV.GRACEFUL_S || (WORKLOAD === 'sessions' ? '120' : '60'), 10);
 const PRE_VUS = Math.min(MAX_VUS, parseInt(__ENV.PRE_VUS || '50', 10));
 const SUMMARY_OUT = __ENV.SUMMARY_OUT || 'summary.json';
 
@@ -63,7 +70,7 @@ const DATA = new SharedArray(WORKLOAD, () => [JSON.parse(open(`../workloads/${WO
 const perMin = (r) => Math.max(1, Math.round(r * 60));
 const third = Math.max(1, Math.round(DURATION_S / 3));
 const base = { timeUnit: '1m', preAllocatedVUs: PRE_VUS, maxVUs: MAX_VUS,
-               gracefulStop: WORKLOAD === 'sessions' ? '90s' : '60s' };
+               gracefulStop: `${GRACEFUL_S}s` };
 const SCENARIOS = {
   steady: { executor: 'constant-arrival-rate', rate: perMin(RATE), duration: `${DURATION_S}s`, ...base },
   ramp: { executor: 'ramping-arrival-rate', startRate: perMin(RATE * 0.1), ...base,
@@ -88,7 +95,7 @@ export const options = {
 
 // ------------------------------------------------------------------ metrics
 // All latencies in milliseconds, only for successful (2xx, complete) responses.
-const ttft = new Trend('ttft_ms', true);                  // first response byte (streaming only)
+const ttft = new Trend('ttft_ms', true);                  // e2e - server generation time (see top)
 const ttftFirst = new Trend('ttft_first_turn_ms', true);  // sessions: turn 1 (cold prefix)
 const ttftFollow = new Trend('ttft_followup_ms', true);   // sessions: turns 2..N (cache can hit)
 const e2e = new Trend('e2e_ms', true);                    // request sent -> last byte
@@ -134,6 +141,7 @@ function parseUsage(res) {
     }
     if (o.timings) {
       out.prompt_ms = o.timings.prompt_ms;
+      out.predicted_ms = o.timings.predicted_ms;
       // timings.cache_n is the number of prompt tokens taken from the cache.
       if (o.timings.cache_n !== undefined) out.cached = o.timings.cache_n;
       if (out.prompt === undefined && o.timings.prompt_n !== undefined) out.prompt = o.timings.prompt_n + (o.timings.cache_n || 0);
@@ -175,9 +183,10 @@ function send(messages, sessionId, turn) {
   if (kind !== 'ok') return;
 
   e2e.add(res.timings.duration); // duration = sending + waiting + receiving
-  if (STREAM) {
-    // waiting = time from the last request byte to the first response byte.
-    const t = res.timings.sending + res.timings.waiting;
+  const t = u.predicted_ms !== undefined
+    ? res.timings.duration - u.predicted_ms
+    : (STREAM ? res.timings.sending + res.timings.waiting : undefined);
+  if (t !== undefined) {
     ttft.add(t);
     if (turn === 1) ttftFirst.add(t);
     if (turn > 1) ttftFollow.add(t);
