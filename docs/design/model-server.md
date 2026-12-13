@@ -44,7 +44,7 @@ We use this one method in all locations:
 
 - The local script sets `LLAMA_ARG_*` variables.
 - The Dockerfile sets the same variables as `ENV` defaults.
-- The Kubernetes manifest will set the same variables.
+- The Kubernetes manifest sets the same variables. The values that it does not set come from the image `ENV`.
 
 Thus the batching benchmark can change a setting with `docker run -e ...` or with a manifest change. It does not need a new image. Command-line arguments also work, because the image ENTRYPOINT is `llama-server`. If a flag and its variable both have values, the flag has priority. We tested this in the container:
 `docker run -e LLAMA_ARG_N_PARALLEL=8 -e LLAMA_ARG_CTX_SIZE=16384 llama-server:dev --threads 2`

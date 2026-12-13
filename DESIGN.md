@@ -881,7 +881,7 @@ We compared the design documents with the code. Where they are different, the co
 | 7 | **KEDA and the HTTP add-on** | A supported component in place of our scaler. | KEDA Prometheus scaler on `router_backend_queue_depth` and `router_waiting_for_backend`, or the HTTP add-on interceptor in place of our cold-start hold. |
 | 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
 | 9 | **Backend response timeout** | Remove the effect of a model server that does not answer. | A timeout to the first byte for streamed requests. Move the queued requests of an unhealthy backend to the others. |
-| 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidates: a bounded internal queue that returns 503 (the router already retries 503); chunked prefill, so a long prompt does not stop the decode of other slots; an endpoint that gives the cached prefix hashes of each slot for KV-aware routing. The source build (5.15) can apply the patch. |
+| 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidate 1: a bounded internal queue that returns 503. The router already retries 503. Candidate 2: chunked prefill, so that a long prompt does not stop the decode of other slots. Candidate 3: an endpoint that gives the cached prefix hashes of each slot. The source build (5.15) can apply the patch. |
 | 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-4 nodes. |
 | 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
 
@@ -891,13 +891,13 @@ We compared the design documents with the code. Where they are different, the co
 Scale from zero needs a router that holds requests at zero endpoints and reports them to the scaler. Envoy fails immediately when no host is healthy. The `prefix-hash` key also comes from the JSON body, and Envoy needs a Lua or Wasm filter for that. For production, I recommend Envoy with the Gateway API Inference Extension.
 
 **2. How does `prefix-hash` work?**
-It sends all turns of a chat to the same model server, so the server uses its KV cache of the earlier turns. It uses consistent hashing: 100 points for each backend on a ring, so a scale event moves only approximately 1/n of the keys. Bounded loads (Mirrokni et al., Google, 2016) limit each backend to 1.25 times the average load, so a hot key moves to the next backend on the ring.
+It sends all turns of a chat to the same model server, so the server uses its KV cache of the earlier turns. Consistent hashing with 100 points for each backend moves only approximately 1/n of the keys at a scale event. Bounded loads (Mirrokni et al., Google, 2016) limit each backend to 1.25 times the average, and a hot key moves to the next backend.
 
 **3. Why do you return 429 and not queue all requests?**
 llama-server queues all requests with no limit, so the router must apply the limit. Above the maximum throughput, a longer queue only adds latency, and clients time out after the work is done. A bounded queue keeps the latency of accepted requests in a known range, and the queue depth tells the scaler to add replicas.
 
 **4. When does the router retry?**
-Only before the client gets the first byte: connection errors, connect timeouts, and 502 or 503 from the backend, on a backend not tried, max 2 retries. A completion has no side effects, so a retry costs only compute. After the first byte, a retry adds a second, different answer, so the router aborts the connection.
+The router retries a connection error, a 502 or a 503 only before the first byte, on a new backend, with a maximum of 2 retries. A completion has no side effects, so a retry costs only compute. After the first byte, a retry adds a second, different answer, so the router aborts the connection.
 
 **5. Why not an HPA on CPU?**
 llama.cpp uses all its threads for each token, so one request already shows CPU near the limit. CPU shows "busy", not "users wait". The scaler uses demand (queued plus in-flight plus held requests) with a target of 4 for each replica, which is the slot count.
@@ -915,4 +915,4 @@ Streams that started on it stop, and the client sees a reset, not a false `[DONE
 An e2-standard-4 has 2 physical cores with hyperthreads and approximately 3.92 allocatable CPUs. One pod of 3 CPU with 3 threads fits, and threads equal the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
 
 **10. How do you know that your benchmark numbers are correct?**
-TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix, so only routing decides the cache hits. k6 uses an open arrival model, and each cell starts new servers and runs 3 times in a rotated order.
+TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix. k6 uses an open arrival model, and each cell starts new servers and runs 3 times.

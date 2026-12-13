@@ -163,7 +163,7 @@ The `Limiter` operates as follows:
 
 The router retries an attempt on a different backend only when all of these conditions are true:
 
-1. The attempt failed **before the client got a byte**. Failures of this type are: connection refused, connection reset, connect timeout (2s), and a 502 or 503 from the backend. llama-server sends 503 while it loads the model.
+1. The attempt failed **before the client got a byte**. Failures of this type are connection refused, connection reset and connect timeout (2s). A 502 or a 503 from the backend is also of this type. llama-server sends 503 while it loads the model.
 2. The client is connected.
 3. A healthy backend is available that this request did not try.
 4. The router made fewer than `MAX_RETRIES` (2) retries.
@@ -183,14 +183,14 @@ Other rules:
 **Discovery** sends the full address list each time the list changes. The pool makes its set equal to the list. Backends that stay in the list keep their queue and their health state.
 
 - `BACKENDS`: a static list, for docker compose and tests.
-- `BACKEND_DNS`: the router resolves a headless Service every 2s.
+- `BACKEND_DNS`: the router resolves a headless Service each 2s.
   - A headless Service (`clusterIP: None`) returns one A record for each ready pod. A normal Service returns one virtual IP.
   - The router needs the pod list. Per-pod queues, per-pod health and hashing to one pod are not possible behind one kube-proxy IP.
   - DNS polling is simpler than a client-go watch on EndpointSlices, and it needs no RBAC. 2s is short compared to the model load time.
   - "No such host" means zero ready pods (scale to zero). Then the list becomes empty.
   - For all other DNS errors, the router keeps the last list. A DNS error gives no information about the pods.
 
-**Health checks.** One goroutine for each backend sends `GET /health` every `HEALTH_CHECK_INTERVAL` (1s). The timeout is `HEALTH_CHECK_TIMEOUT` (1s).
+**Health checks.** One goroutine for each backend sends `GET /health` each `HEALTH_CHECK_INTERVAL` (1s). The timeout is `HEALTH_CHECK_TIMEOUT` (1s).
 
 | Event | Result |
 |---|---|
@@ -248,7 +248,7 @@ These requests are not in the counts:
 | `router_retries_total` | counter | `reason` | `connect`, `status_502`, `status_503`. |
 | `router_rejected_total` | counter | `reason` | `queue_full` (429) and `cold_start_timeout` (503). |
 
-**Buckets.** The default Prometheus buckets (5ms to 10s) are for web APIs. A completion from a 0.5B model on a CPU takes from approximately 100ms (a few tokens) to more than one minute (hundreds of tokens, or a queue wait). A cold-start hold can continue for 180s. Thus, the router uses these buckets:
+**Buckets.** The default Prometheus buckets (5ms to 10s) are for web APIs. A completion from a 0.5B model on a CPU takes from approximately 100ms (a few tokens) to more than one minute. Hundreds of tokens, or a queue wait, take that long. A cold-start hold can continue for 180s. Thus, the router uses these buckets:
 
 | Histogram | Buckets (seconds) |
 |---|---|
