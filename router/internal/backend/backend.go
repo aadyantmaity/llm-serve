@@ -1,0 +1,29 @@
+// Package backend models the llama-server replicas the router sends
+// traffic to: their address, their health, and their per-backend queue.
+package backend
+
+import (
+	"fmt"
+	"net/url"
+)
+
+// Backend is one llama-server replica.
+type Backend struct {
+	// Addr is the base URL, e.g. "http://10.4.0.7:8080". It is the
+	// backend's identity: in metrics labels, on the hash ring, and in
+	// discovery updates.
+	Addr string
+	URL  *url.URL
+}
+
+// New parses addr and returns a Backend.
+func New(addr string) (*Backend, error) {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return nil, fmt.Errorf("backend %q: %w", addr, err)
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("backend %q: want scheme://host:port", addr)
+	}
+	return &Backend{Addr: addr, URL: u}, nil
+}

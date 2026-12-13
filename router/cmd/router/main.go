@@ -13,7 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aadyantmaity/llm-serve/router/internal/backend"
 	"github.com/aadyantmaity/llm-serve/router/internal/config"
+	"github.com/aadyantmaity/llm-serve/router/internal/proxy"
 )
 
 func main() {
@@ -33,10 +35,14 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok\n"))
-	})
+	if len(cfg.Backends) == 0 {
+		return errors.New("only BACKENDS is supported so far")
+	}
+	b, err := backend.New(cfg.Backends[0])
+	if err != nil {
+		return err
+	}
+	mux := proxy.NewServer(b).Handler()
 
 	srv := &http.Server{
 		Addr:    cfg.ListenAddr,
