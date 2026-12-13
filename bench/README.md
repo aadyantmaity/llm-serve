@@ -49,8 +49,8 @@ The raw output of each run goes to `bench/out/` (git ignores it). The CSV files 
 
 | Workload | One k6 iteration | Prompt | Output |
 |---|---|---|---|
-| `short` | One request | One user message, approximately 12 tokens. The prompts are independent. | `MAX_TOKENS` = 64 |
-| `sessions` | One session: 4 requests in sequence | A long system prompt (approximately 730 tokens), then the conversation | `MAX_TOKENS` = 32 for each turn |
+| `short` | One request | One user message. With the chat template, approximately 35-40 prompt tokens. The prompts are independent. | `MAX_TOKENS` = 64 |
+| `sessions` | One session: 4 requests in sequence | A long system prompt (955-1,000 tokens, measured with llama-server), then the conversation | `MAX_TOKENS` = 32 for each turn |
 
 The `sessions` workload operates as follows:
 
@@ -86,19 +86,35 @@ The k6 script records both values. The CSV column `cache_hit_ratio` is cached pr
 
 ## Time to first token (TTFT)
 
-k6 reads the full HTTP response before the script gets it. Thus k6 cannot give the time of the first SSE event in the body. We use a different fact:
+k6 reads the full HTTP response before the script gets it. Thus k6 cannot give the time of the first SSE event in the body.
 
-- With `"stream": true`, llama-server sends the status line and the headers **together with the first token**. The server waits for the first result before it answers, so that it can still send an error as JSON with a 4xx status.
-- The router sends the backend headers to the client when they arrive (`router/internal/proxy/forward.go`).
+The k6 value `http_req_waiting` (request sent → first response byte) is **not** the TTFT. We measured this on llama-server b13235 with a streamed request:
 
-Thus the k6 value `sending + waiting` (request sent → first response byte) is the client-side TTFT. With `fakebackend` (`-ttft 50ms`), k6 measured a TTFT p50 of 51.5 ms. This confirms the method.
+| Event | Time after the request |
+|---|---|
+| Response headers | 3-4 ms |
+| First SSE event (first token) | 99-146 ms |
 
-We also scrape the router histogram `router_time_to_first_byte_seconds` before and after each run. `promstats.py` subtracts the two scrapes and calculates the quantiles with linear interpolation, like PromQL `histogram_quantile()`. This value is a cross-check only:
+llama-server sends the headers before it processes the prompt. The router copies the backend headers when they arrive, so the router does the same.
 
-- The buckets double in size (25 ms, 50 ms, 100 ms, 250 ms, ...). A quantile estimate can be wrong by up to one bucket width. In a smoke test, the true p50 was 52 ms and the bucket estimate was 75 ms.
-- The mean (`_sum / _count`) is exact. In the same test, the mean was 51.7 ms from the histogram and 51.9 ms from k6.
+Thus the k6 script calculates the TTFT from two values:
 
-The CSV files contain both values. The plots and the headline numbers use the k6 values.
+```
+TTFT = e2e (k6: request sent -> last byte) - timings.predicted_ms (llama-server)
+```
+
+- `timings.predicted_ms` is the time from the first token to the last token (`t_gen_last - t_prompt_last` in `server-common.h`). The first token comes from the last prompt batch.
+- Thus the remainder is the time from the request to the first token, as the client sees it. It includes the network, the router, the queue and the prompt processing.
+- A backend without `timings` (`fakebackend`) gives no `predicted_ms`. Then the script uses `http_req_waiting`. `fakebackend` sends its headers together with the first token, so that value is correct for it.
+
+**Cross-check.** The router histogram `router_time_to_first_byte_seconds` records the time of the first *body* byte, which is the first token. The script scrapes the router before and after each run. `promstats.py` subtracts the two scrapes. In a test with one llama-server and the `sessions` workload, the means agreed:
+
+| Source | Mean TTFT |
+|---|---|
+| k6 (e2e - predicted_ms) | 1017.1 ms |
+| Router histogram (`_sum / _count`) | 1016.6 ms |
+
+The histogram quantiles are not exact. The buckets double in size (250 ms, 500 ms, 1 s, 2.5 s, 5 s). `promstats.py` uses linear interpolation in a bucket, like PromQL `histogram_quantile()`. In the same test, the true p50 was 547 ms and the bucket estimate was 500 ms. The true p99 was 2.59 s and the bucket estimate was 4.85 s. Thus the CSV files contain the router values as a cross-check only. The plots and the headline numbers use the k6 values.
 
 ## Method
 
@@ -127,7 +143,7 @@ We ran each script with `FAKE=1` and short durations. The results:
 
 | Script | Result |
 |---|---|
-| `k6/llm.js` (`steady`, `ramp`, `spike`) | All requests OK. TTFT p50 51.5 ms with a 50 ms fake TTFT. The iteration counts agree with the arrival pattern (ramp 99, spike 559). |
+| `k6/llm.js` (`steady`, `ramp`, `spike`) | All requests OK. TTFT p50 51.5 ms with a 50 ms fake TTFT (`fakebackend` uses the `http_req_waiting` path). The iteration counts agree with the arrival pattern (ramp 99, spike 559). |
 | `run_router_overhead.sh` | Direct TTFT p50 10.3-10.4 ms. Through the router 10.5-10.7 ms. |
 | `run_policies.sh` | 6 cells, all requests OK, the policy order rotates. |
 | `run_batching.sh` | The CSV has the overload points (served rate lower than offered rate, dropped iterations). |

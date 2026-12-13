@@ -9,7 +9,7 @@ Writes two files next to this script:
                  context). Used by the batching and failure runs.
   sessions.json  material for multi-turn chat sessions: long per-session
                  "system prompts" (a support-agent instruction block plus a
-                 customer record and an order history, ~700 tokens), a list of
+                 customer record and an order history, 955-1000 tokens as measured by llama-server), a list of
                  follow-up user questions and canned assistant replies.
 
 The k6 script builds one session per iteration from these pieces. It puts a
@@ -19,7 +19,7 @@ session share a prefix. That is the case where routing decides cache hits:
 a follow-up turn is fast only if it lands on the server that served the
 earlier turns of the same session. See bench/README.md, "Prompt caching".
 
-Token counts are estimates (about 4 characters per token for English text with
+Token counts are estimates (about 3 characters per token for this text with
 the Qwen2.5 tokenizer). The k6 script records the real counts that llama-server
 reports (usage.prompt_tokens) for every request.
 """
@@ -34,7 +34,7 @@ N_SHORT = 400
 N_SYSTEM = 32          # distinct long system prompts (reused round-robin by sessions)
 N_TURN_SETS = 64       # distinct follow-up question sequences
 TURNS_PER_SESSION = 4  # fixed, so runs are comparable
-TARGET_SYSTEM_CHARS = 2800  # ~700 tokens
+TARGET_SYSTEM_CHARS = 2800  # ~1000 tokens (measured)
 
 rng = random.Random(SEED)
 
@@ -166,7 +166,7 @@ def main():
 
     avg_sys = sum(map(len, systems)) / len(systems)
     print(f"short.json: {len(short)} prompts, avg {sum(map(len, short)) / len(short):.0f} chars")
-    print(f"sessions.json: {len(systems)} system prompts, avg {avg_sys:.0f} chars (~{avg_sys / 4:.0f} tokens), "
+    print(f"sessions.json: {len(systems)} system prompts, avg {avg_sys:.0f} chars (~{avg_sys / 3:.0f} tokens), "
           f"{len(turn_sets)} turn sets x {TURNS_PER_SESSION} turns")
 
 
