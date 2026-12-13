@@ -17,8 +17,8 @@ REGISTRY        ?= $(REGION)-docker.pkg.dev/$(PROJECT)/llm-serve
 # the same value (same commit, or pass TAG=... to both).
 TAG             ?= $(shell git rev-parse --short HEAD)
 SYSTEM_MACHINE  ?= e2-standard-2
-LLAMA_MACHINE   ?= e2-standard-4
-LLAMA_MAX_NODES ?= 4
+LLAMA_MACHINE   ?= e2-standard-2
+LLAMA_MAX_NODES ?= 3
 DISK_GB         ?= 30
 # SPOT=1: the llama pool uses Spot VMs (about 70% cheaper, but Google can
 # stop a node with 30 s notice). See docs/design/deploy.md.

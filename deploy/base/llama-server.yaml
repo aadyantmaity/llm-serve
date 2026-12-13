@@ -32,20 +32,27 @@ spec:
           ports:
             - {name: http, containerPort: 8080}
           env:
-            # THREADS must equal the CPU limit (3). More threads than CPUs
-            # makes the CFS quota stop threads that the others wait for.
-            - {name: LLAMA_ARG_THREADS, value: "3"}
+            # One compute thread. THREADS must not be more than the CPU
+            # limit: the CFS quota would stop threads that the others wait
+            # for. 1 thread on each of 3 nodes is also the shape of the local
+            # benchmarks (3 servers x 1 thread).
+            - {name: LLAMA_ARG_THREADS, value: "1"}
             # Slots. The router MAX_INFLIGHT_PER_BACKEND and the scaler
             # TARGET_PER_REPLICA use the same number.
             - {name: LLAMA_ARG_N_PARALLEL, value: "4"}
             - {name: LLAMA_ARG_CTX_SIZE, value: "8192"}
             - {name: LLAMA_ARG_ENDPOINT_METRICS, value: "1"}
           resources:
-            # Sized for ONE pod on an e2-standard-4 node (3.92 CPU allocatable,
-            # about 0.3 CPU for GKE DaemonSets). requests == limits gives the
-            # Guaranteed QoS class: the pod is the last to be evicted.
-            requests: {cpu: "3", memory: 2Gi}
-            limits: {cpu: "3", memory: 2Gi}
+            # Sized for ONE pod on an e2-standard-2 node:
+            #   1.93 CPU allocatable
+            # - 0.25 CPU GKE DaemonSets (kube-proxy, logging, metrics, CSI)
+            # = 1.68 CPU free. The pod takes 1.25: 1 for the compute thread
+            # and 0.25 for the HTTP threads, so the compute thread is never
+            # throttled. The 0.4 CPU margin covers a wrong DaemonSet estimate:
+            # a pod that does not fit stays Pending. See deploy.md.
+            # requests == limits gives the Guaranteed QoS class.
+            requests: {cpu: 1250m, memory: 2Gi}
+            limits: {cpu: 1250m, memory: 2Gi}
           # startupProbe: allows up to 60 s for the model load. The other
           # probes start only after it succeeds, so a slow load (cold page
           # cache on a new node) does not cause a liveness kill.

@@ -18,12 +18,13 @@ x-llama: &llama
     context: ../..
     dockerfile: docker/llama-server/Dockerfile
   environment:
-    # Same value as the CPU limit below: more threads than CPUs makes the
-    # llama.cpp threads wait for each other (see docs/design/model-server.md).
-    LLAMA_ARG_THREADS: "3"
+    # Same values as one GKE pod: 1 thread, 1.25 CPUs. More threads than
+    # CPUs makes the llama.cpp threads wait for each other
+    # (see docs/design/model-server.md).
+    LLAMA_ARG_THREADS: "1"
     LLAMA_ARG_N_PARALLEL: "4"
     LLAMA_ARG_ENDPOINT_METRICS: "1"
-  cpus: 3
+  cpus: 1.25
   mem_limit: 2g
   restart: unless-stopped
   # The image has a HEALTHCHECK on /health. The router does its own health

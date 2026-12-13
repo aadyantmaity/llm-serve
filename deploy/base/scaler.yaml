@@ -28,7 +28,9 @@ spec:
             - name: ROUTER_LOAD_URL
               value: http://router.llm-serve.svc.cluster.local:8000/internal/load
             - {name: MIN_REPLICAS, value: "0"}
-            - {name: MAX_REPLICAS, value: "4"}
+            # 3 llama nodes x 2 vCPU + the 2-vCPU system node = 8 vCPU, the
+            # free-trial limit. Keep this equal to LLAMA_MAX_NODES (Makefile).
+            - {name: MAX_REPLICAS, value: "3"}
             - {name: TARGET_PER_REPLICA, value: "4"}
           resources:
             requests: {cpu: 50m, memory: 32Mi}

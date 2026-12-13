@@ -23,9 +23,11 @@ patches:
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: IfNotPresent
 
-  # Smaller llama-server pods: all replicas share the CPUs of one laptop.
-  # THREADS still equals the CPU limit. A strategic merge patch merges the
-  # env list by `name`, so the order of the base list does not matter.
+  # llama-server pods for one laptop: smaller requests (all replicas share
+  # the CPUs of one node) and 2 threads. These are the settings of the kind
+  # results in docs/design/deploy.md. GKE uses 1 thread (base).
+  # THREADS equals the CPU limit. A strategic merge patch merges the env
+  # list by `name`, so the order of the base list does not matter.
   - patch: |-
       apiVersion: apps/v1
       kind: Deployment
@@ -52,7 +54,6 @@ patches:
             containers:
               - name: scaler
                 env:
-                  - {name: MAX_REPLICAS, value: "3"}
                   - {name: SCALE_UP_WINDOW, value: 6s}
                   - {name: SCALE_DOWN_COOLDOWN, value: 20s}
                   - {name: IDLE_TO_ZERO, value: 60s}
