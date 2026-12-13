@@ -587,6 +587,236 @@ Two related rules in the manifests:
 
 **Tradeoff.** One scaler replica and no leader election. If the scaler stops, the cluster keeps its current size until the Deployment starts the scaler again. [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives a Lease-based design for more replicas.
 
+### 5.14 The model is in the image
+
+**Decision.** The `llama-server` image contains the model file at `/models/model.gguf`. A build stage downloads it from a pinned Hugging Face revision and checks its sha256. Details: [model-server.md](docs/design/model-server.md#the-model-is-in-the-image).
+
+**Why.**
+
+- This project measures the cold start from zero, so the cold start is important.
+- With the model in the image, a pod on a node that has the image starts in approximately 1 s. It needs no network.
+- One image digest pins the server and the model together. This gives the best reproducibility.
+- The model is small: the arm64 image is 524 MB, and the model is approximately 90% of it.
+- The download stage runs on the build platform. The GGUF file is the same for all CPU types, so a multi-arch build downloads it one time.
+
+**Alternatives considered.**
+
+| Option | Cold start | Why not |
+|---|---|---|
+| An init container downloads the model from Hugging Face or GCS | Image pull plus a 470 MB download for each new pod (45 to 90 s from Hugging Face in our tests) | Slower. Depends on the availability and rate limits of the source during a scale-out. |
+| A PersistentVolume (ReadOnlyMany) | Fast mount | More infrastructure. A ReadWriteOnce disk cannot attach to many nodes. |
+
+**Tradeoff.** A new model needs a new image. On a new node, the image pull (approximately 525 MB) is the largest part of the pod start. For a 70B model, this method is not practical. Then use a volume or a cache on the node.
+
+### 5.15 Build llama.cpp from source
+
+**Decision.** The image compiles `llama-server` from the llama.cpp tag `b13235` on `debian:trixie-slim`. The build checks that the tag gives commit `6790357d…`. Details: [model-server.md](docs/design/model-server.md#build-from-source-or-use-the-official-image).
+
+**The incident that started this decision.** The first image used `FROM ghcr.io/ggml-org/llama.cpp:server-b13235`. During development, the host disk became full while Docker pulled that image.
+
+1. Docker wrote the Ubuntu base layer incompletely. 14,049 files in the layer had a size of 0 bytes, for example `libc.so.6` and `dash`.
+2. Each container from that image failed with `exec format error`.
+3. A new pull did not repair the layer, because Docker kept the damaged copy.
+4. We did not purge the Docker data, because other projects on the same machine use it.
+5. A source build on Debian does not use the damaged layer. Thus we changed to a source build (commit `9885751`).
+
+**Why we keep the source build.** The incident was the trigger. These are the reasons that stay true:
+
+| Reason | Details |
+|---|---|
+| Exact source pin | The build fails if the tag moves to a different commit. |
+| Control of the CPU flags | `GGML_NATIVE=OFF` prevents a `-march=native` binary that fails with SIGILL on a different CPU. `GGML_BACKEND_DL=ON` and `GGML_CPU_ALL_VARIANTS=ON` build one CPU backend for each feature level. At startup, ggml loads the best one, for example AVX2 on an e2-standard-4. |
+| Smaller image | 524 MB, against 786 MB for the version based on the official image. The runtime has no Python and no ffmpeg. |
+| Patches | A change to llama.cpp (section 9) can apply a patch before the compile step. |
+
+Why `trixie` and not `bookworm`: the arm64 CPU variants include armv9.2 with SME. GCC 12 in bookworm does not know these `-march` values, and the build failed. GCC 14 in trixie compiles them.
+
+The builder stage clones, compiles and deletes the source in one `RUN` step. Only approximately 30 MB stays in the build cache. The compile uses `-j 4`, so it does not use all the CPU and memory of the host.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| The official image | The upstream CI builds it, and an image build takes seconds. But we cannot control the flags or apply patches, and it is larger. |
+| Repair the local Docker store (`docker system prune`) | It deletes the data of other projects on the same machine. It also does not give the other advantages. |
+
+**Tradeoff.** The build takes time: 5.6 minutes on an Apple M4, and longer on the default Cloud Build machine. We must also update the Debian base for security fixes.
+
+### 5.16 One model server on each e2-standard-4, threads equal to the CPU limit
+
+**Decision.** Each `llama-server` pod has `requests = limits = 3 CPU` and 2 GiB of memory. `LLAMA_ARG_THREADS` is 3. One pod uses one e2-standard-4 node. Details: [deploy.md](docs/design/deploy.md#pod-sizing-on-e2-standard-4) and [model-server.md](docs/design/model-server.md#threads-and-cores).
+
+**Why.**
+
+- **An e2-standard-4 has 4 vCPUs, which are 2 physical cores with 2 hyperthreads each.** Approximately 3.92 CPUs are allocatable. The GKE DaemonSets request approximately 0.3 CPU. Thus a pod of 3 CPU fits, and 2 pods of 2 CPU do not.
+- **Threads must not be more than the CPU limit.** llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
+- **Decode is limited by memory bandwidth.** For each token, the CPU reads all the weights (approximately 0.46 GB). Two pods on one node divide the bandwidth. On the M4, 2 → 4 threads increased decode only from 51 to 73 tokens/s.
+- **Guaranteed QoS.** `requests` equal `limits`, so the kubelet evicts this pod last.
+- **A simple scaling unit.** One more replica is one more node. The cluster autoscaler adds a node when a pod is Pending and removes it when the pod stops.
+- **Memory.** The model is 491 MB (mmap). The KV cache is 96 MiB. The prompt cache has a limit of 512 MiB. The idle server uses 385 MiB. 2 GiB gives a margin.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| 2 pods of 2 CPU on each node | Does not fit: 4 + 0.3 > 3.92. |
+| 2 pods of 1.5 CPU, 1 thread each | Fits, but each pod gets half the memory bandwidth and one thread. |
+| 4 threads with a 3-CPU limit | CFS throttling makes the latency irregular. |
+| A larger machine (e2-standard-8) with 2 pods | Larger scaling steps and a higher cost for each step. |
+
+**Tradeoff.** Approximately 0.6 CPU of each llama node is not used. A scale-up on GKE needs a new node, which adds approximately one minute. The router has no CPU limit, because CFS throttling of the proxy adds latency to each token.
+
+### 5.17 `--parallel 4` and continuous batching
+
+**Decision.** Each model server has 4 slots (`--parallel 4`), 8192 tokens of context (2048 for each slot) and continuous batching. Unified KV is off. Details: [model-server.md](docs/design/model-server.md#configuration-each-setting-is-an-environment-variable).
+
+**Why.**
+
+- **Batching increases throughput on a memory-bound CPU.** Decode reads all the weights for each step. With 4 active slots, one read of the weights makes 4 tokens.
+- **Continuous batching** lets a new request join the batch between two decode steps. It does not wait for the batch to finish.
+- **4 slots keep the context for each slot at 2048 tokens.** The context is `ctx / parallel`. The `sessions` benchmark prompt (approximately 730 tokens and a growing history) fits.
+- **Unified KV off** makes the rule "context for each slot = ctx / parallel" always true and easy to explain.
+- The KV cache for 8192 tokens is 96 MiB. Memory is not the limit.
+- All settings are `LLAMA_ARG_*` environment variables. The batching benchmark changes them without a new image.
+
+**Alternatives considered.**
+
+| Option | Effect |
+|---|---|
+| `--parallel 1` | The lowest latency for each request. Low throughput, and a long queue for each replica. |
+| `--parallel 8` or 16 | Higher throughput, but slower tokens for each request and a longer TTFT. The context for each slot becomes smaller unless `ctx` increases. |
+| Unified KV | Better for requests with very different lengths. Harder to explain the limits. |
+
+The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arrival rate. The results will be in [results/README.md](results/README.md).
+
+**Tradeoff.** A prompt plus output longer than 2048 tokens gets 400 from llama-server. If you change `--parallel`, also change `MAX_INFLIGHT_PER_BACKEND` in the router and `TARGET_PER_REPLICA` in the scaler.
+
+### 5.18 Two node pools, and Spot as an option
+
+**Decision.** GKE Standard, zonal, with two node pools. Details: [deploy.md](docs/design/deploy.md#gke-node-pools).
+
+| Pool | Machine | Nodes | Taint | Runs |
+|---|---|---|---|---|
+| `system` | e2-standard-2 | 1, always on | none | GKE system pods, router, scaler, Prometheus |
+| `llama` | e2-standard-4 | 0 to 4, autoscaled | `workload=llama:NoSchedule` | `llama-server` only |
+
+**Why.**
+
+- Some pods must always run: the GKE system pods, the router and the scaler. The router must hold requests at 0 replicas, and the scaler must see them.
+- The llama nodes cost money only when a model server runs.
+- The taint keeps all other pods off the llama nodes. Thus the cluster autoscaler can remove a llama node when its model server stops.
+- e2-medium is too small for the system pool. The GKE system pods request approximately 0.7 CPU, and an e2-medium has approximately 0.94 allocatable.
+- `--autoscaling-profile optimize-utilization` removes empty nodes faster than the default profile.
+
+**Cost** (approximate us-west1 list prices):
+
+| State | On-demand | Spot llama pool |
+|---|---|---|
+| Idle, 0 llama nodes | approximately 0.08 USD/h (2 USD/day) | same |
+| 1 llama node | approximately 0.22 USD/h | approximately 0.13 USD/h |
+| 4 llama nodes | approximately 0.65 USD/h | approximately 0.30 USD/h |
+
+The GKE free tier credit pays the cluster fee of one zonal cluster. **Run `make down` at the end of every session.**
+
+**Spot.** `make up SPOT=1` puts the llama pool on Spot VMs. They cost approximately 60 to 70% less. Google can stop a Spot VM with 30 s of notice. The model servers have no state, so a preemption loses only the running requests. The router and the scaler never use Spot, because the full service stops without them. Use on-demand VMs for latency benchmarks.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| One e2-standard-4 pool with min 1 | The system pods, our pods and one model server need 4.05 CPU, more than 3.92. The node also never goes to 0. |
+| One pool with min 0 | The system pods and the router need a node, so the last node is never removed. |
+| GKE Autopilot | Billing by pod request makes scale to zero automatic. But it gives less control of the node type, and node provisioning is part of each cold start. A good alternative. |
+
+**Tradeoff.** The always-on node costs approximately 1.60 USD each day. A cold start from 0 llama nodes includes node creation.
+
+### 5.19 Cloud Build for the amd64 images
+
+**Decision.** `make push` runs `gcloud builds submit` with `deploy/cloudbuild.yaml`. Cloud Build builds the three images on amd64 machines and pushes them to Artifact Registry. Details: [deploy.md](docs/design/deploy.md#images-and-cloud-build).
+
+**Why.**
+
+- The development Mac is arm64. The GKE nodes are amd64.
+- An amd64 compile of llama.cpp under QEMU emulation is very slow and needs several GB of free disk. The Mac did not have sufficient free disk.
+- Cloud Build machines are amd64, so the compile is native. The three builds run at the same time.
+- `.gcloudignore` uploads only `docker/`, `router/`, `scaler/` and `scripts/`. It does not upload `models/` (470 MB) or `third_party/`.
+- The image tag is the short git commit. `make deploy` replaces the `:TAG` placeholder with that commit, so a deploy always names an exact image.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| `docker buildx --platform linux/amd64` on the Mac | QEMU emulation, very slow, and not sufficient disk. |
+| Cross-compile llama.cpp for amd64 on arm64 | Possible, but a C++ cross toolchain is more work than a native amd64 build. |
+| GitHub Actions on amd64 runners | A good option for CI. It needs credentials for Artifact Registry in GitHub. |
+
+**Tradeoff.** The default Cloud Build machine has a free tier of 2,500 build-minutes each month. A faster machine (`BUILD_MACHINE=e2-highcpu-8`) is not free. **We did not run `make push` yet, so the Cloud Build configuration is not tested.**
+
+### 5.20 Metrics: TTFT and LLM-sized buckets
+
+**Decision.** The router exports Prometheus histograms with custom buckets. The most important metric is the time to first byte, which is the TTFT for a stream. Details: [router.md, section 8](docs/design/router.md#8-metrics).
+
+| Metric | Why |
+|---|---|
+| `router_time_to_first_byte_seconds` | Chat users feel the TTFT. `prefix-hash` must make it better. |
+| `router_queue_wait_seconds` | It shows the difference between "the model is slow" and "we need more replicas". |
+| `router_request_duration_seconds` | The end-to-end latency, including the queue and the cold-start hold. |
+| `router_backend_queue_depth`, `router_backend_inflight_requests`, `router_backend_healthy` | The state of each backend. The queue depth is the scaling signal. |
+| `router_waiting_for_backend` | The number of requests in the cold-start hold. |
+| `router_rejected_total{reason}`, `router_retries_total{reason}` | 429, cold-start timeouts and retries. |
+| `router_requests_total{status}` | `status="499"` means that the client disconnected first. Cancellations do not count as errors. |
+| `scaler_decisions_total{reason}` | One count for each tick, with a fixed set of reasons. It explains each scaling action. |
+
+**Buckets.** The default Prometheus buckets (5 ms to 10 s) are for web APIs. A completion on a CPU takes from approximately 100 ms to more than one minute. A cold-start hold can take 180 s.
+
+| Histogram | Buckets (seconds) |
+|---|---|
+| Duration | 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 60, 120, 180, 300 |
+| TTFB | 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 180 |
+| Queue wait | 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 |
+
+Each bucket is approximately two times the previous bucket. Thus the relative error of a quantile estimate is almost the same at all scales. The TTFB histogram has more buckets at the low end, where cache hits show.
+
+Other choices:
+
+- A custom collector reads the per-backend gauges at each scrape. Gauges that the code updates at each change are a second copy of the state, and removed backends leave old series.
+- The server owns a private registry. Tests can make many routers without "duplicate registration" errors.
+- The `backend` label has one value for each pod. The number of pods is small.
+- llama-server also exports its own metrics (`LLAMA_ARG_ENDPOINT_METRICS=1`), for example `llamacpp:requests_deferred`.
+
+**Alternatives considered.** OpenTelemetry tracing gives one trace for each request. It needs a collector, and the metrics answer our questions. Native Prometheus histograms need no bucket list, but not all tools support them yet.
+
+**Tradeoff.** A quantile from buckets can be wrong by up to one bucket width. Thus the benchmarks use client-side values for the headline numbers (section 5.21).
+
+### 5.21 Benchmark method
+
+**Decision.** k6 sends the load from the client side, with an open arrival model. The scripts are in `bench/`, and the results are in `results/`. Details: [bench/README.md](bench/README.md).
+
+| Choice | Why |
+|---|---|
+| **Client-side TTFT** | k6 reads the full response, so it cannot time the first SSE event. But llama-server sends the headers together with the first token, and the router flushes the headers when they arrive. Thus "request sent → first response byte" in k6 is the TTFT. With a fake backend at 50 ms TTFT, k6 measured a p50 of 51.5 ms. |
+| **Fixed decode work** | Each request sets `max_tokens` and `ignore_eos: true`, with `temperature` 0. Each request then generates exactly `max_tokens` tokens in all runs. |
+| **Unique session prefixes** | Each system prompt starts with a unique `Session <run>-<n>` line. Only the turns of one session share a prefix. Thus the routing policy decides the cache hits. |
+| **Canned history** | The conversation history contains fixed assistant replies, not the model output. All runs send the same tokens. |
+| **Open arrival model** | k6 starts iterations on a schedule. A slow server does not slow the load generator, so overload shows ("coordinated omission"). |
+| **New servers for each cell** | No cell gets cache hits from an earlier cell. |
+| **Warmup with different sessions** | The processes are warm, but no prefix is shared with the measured sessions. |
+| **Rotated order, 3 repetitions** | A slow change of the machine does not always affect the same variant. The error bars show the minimum and the maximum. |
+| **Exact percentiles** | k6 keeps all samples. The router histogram is a cross-check only. In a smoke test, the true p50 was 52 ms and the bucket estimate was 75 ms. |
+| **CPU only, fixed threads** | The deployed image is CPU only. The total llama.cpp threads stay below the core count, so k6 and the router have free cores. |
+
+**Why unique sessions.** Many applications use one system prompt for all users. Then all servers cache it after a few requests, and the routing policy is not important. A per-session context is the case where routing decides the cache hits. We measure that case and we state the choice.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| A closed model (N users in a loop) | The load decreases when the server becomes slow. The overload does not show. |
+| Server-side TTFT only (router histogram) | Bucket error, and it does not include the client's network path. |
+| Random output lengths | More realistic, but each run has different decode work. Then differences between policies are hard to see. |
+
+**Tradeoff.** The benchmarks run on an Apple M4, not on GKE. The M4 has performance and efficiency cores, and macOS does not let a process select its cores. Thus the numbers show the shape of the results, not GKE values. `results/README.md` gives the thread settings and this limit.
+
 ## 6. Failure modes
 
 This section is not written yet.
