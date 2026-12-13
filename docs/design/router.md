@@ -190,6 +190,7 @@ Other rules:
 - The router sends a 4xx or a 500 from the backend to the client without a retry. These errors are about the request, or they come from a bug that occurs again.
 - A connection error or a timeout before the first byte also removes the backend from the routing set immediately (passive ejection). The requests in its queue then go to other backends (section 4).
 - If the failed backend was the last healthy backend, the retry waits in the cold-start hold until a backend is healthy.
+- For a non-streamed request, llama-server sends the headers only after the full generation. Thus, a backend failure or a request timeout during the generation occurs before the first byte. The router ejects the backend and retries the full request on a different backend. The client gets one complete answer, but the compute of the first attempt is lost.
 
 ## 5a. Backend timeouts
 

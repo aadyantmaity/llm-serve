@@ -364,7 +364,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 
 **Decision.** The router retries an attempt on a different backend only when all of these conditions are true. Details: [router.md, section 5](docs/design/router.md#5-retries).
 
-1. The attempt failed before the client got a byte. These failures are: connection refused, connection reset, connect timeout (2 s), and 502 or 503 from the backend.
+1. The attempt failed before the client got a byte. These failures are: connection refused, connection reset, a backend timeout before the first byte (connect 2 s, first byte 30 s for streams, full request 300 s for non-streamed requests), and 502 or 503 from the backend.
 2. The client is connected.
 3. A healthy backend is available that this request did not try.
 4. The router made fewer than `MAX_RETRIES` (2) retries.
@@ -396,7 +396,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 | Check | Who | Rule |
 |---|---|---|
 | Active | Router | One goroutine for each backend sends `GET /health` each 1 s (timeout 1 s). 2 failures in sequence remove the backend. 1 success adds it again. A new backend is unhealthy until its first 200. |
-| Passive | Router | A connection error on a real request removes the backend immediately. The next good probe adds it again. |
+| Passive | Router | A connection error or a backend timeout before the first byte on a real request removes the backend immediately. The requests in its queue go to other backends. The next good probe adds it again. |
 | Readiness | Kubelet | `GET /health` each 2 s, 2 failures. Only ready pods are in the DNS records of the headless Service. |
 
 **Why.**
@@ -831,8 +831,8 @@ Other choices:
 
 | What fails | What happens | How we see it |
 |---|---|---|
-| A model server stops (crash, pod deleted, OOM kill) | Streams that started on it stop without `[DONE]`; the client sees a reset. Queued and new requests get a connection error, and the router retries them on a different backend. Passive ejection removes the backend immediately. The Deployment starts a new pod. | `router_backend_healthy{backend}` = 0, `router_retries_total{reason="connect"}`, the restart count in `kubectl get pods`, router log "backend ejected" |
-| A model server does not answer (it accepts TCP, but sends nothing) | Two probe timeouts (2 s) remove it from the routing set. Requests that already run on it, or wait in its queue, wait until the client stops. The router has no backend response timeout. The liveness probe restarts the server after approximately 30 s. | `router_backend_healthy` = 0, TTFB and duration increase, liveness restarts |
+| A model server stops (crash, pod deleted, OOM kill) | Streams that started on it stop without `[DONE]`; the client sees a reset. New requests get a connection error, and the router retries them on a different backend. Passive ejection removes the backend immediately. Its queued requests then go to other backends, or to the cold-start hold. The Deployment starts a new pod. | `router_backend_healthy{backend}` = 0, `router_retries_total{reason="connect"}`, the restart count in `kubectl get pods`, router log "backend ejected" |
+| A model server does not answer (it accepts TCP, but sends nothing) | A running stream fails after the first-byte timeout (30 s) or the stream-idle timeout (30 s). A non-streamed request fails after the request timeout (300 s). A failure before the first byte ejects the backend, and the router retries the request on a different backend. After the first byte, the router aborts the client connection. When the backend leaves the routing set (ejection, or two failed probes), its queued requests go to other backends. The liveness probe restarts the server after approximately 30 s. | `router_backend_timeouts_total{kind}`, `router_retries_total{reason="timeout_first_byte"}`, `router_rerouted_total`, `router_backend_healthy` = 0 |
 | A model server loads the model (503) | The router retries the request on a different backend. The active check keeps the backend out of the routing set until it returns 200. | `router_retries_total{reason="status_503"}` |
 | All model servers are down, or there are 0 replicas | The router holds the requests for a maximum of 180 s. The scaler sees demand at 0 replicas and sets 1 replica. If no backend is ready in time, the client gets 503. | `router_waiting_for_backend`, `router_rejected_total{reason="cold_start_timeout"}`, `scaler_decisions_total{reason="cold_start"}` |
 | Overload (more requests than the slots and queues can hold) | The router returns 429 with `Retry-After: 1`. After 10 s of high demand, the scaler adds up to 2 replicas. | `router_rejected_total{reason="queue_full"}`, `router_backend_queue_depth`, `scaler_decisions_total{reason="high_load"}` |
@@ -855,7 +855,7 @@ We compared the design documents with the code. Where they are different, the co
 | # | Document | What the document says | What the code does |
 |---|---|---|---|
 | 1 | [docs/CONTRACT.md](docs/CONTRACT.md), Scaler | "When `waiting_for_backend` is more than 0 and there are 0 replicas, the scaler sets 1 replica." | The scaler sets 1 replica when the total demand (`queued + inflight + waiting_for_backend`) is more than 0 at 0 replicas (`scaler/internal/policy/policy.go`). The result is almost always the same, because at 0 replicas only held requests remain. |
-| 2 | [docs/design/router.md](docs/design/router.md), section 5 | Lists the retry failures, but does not give the non-streamed case. | For a non-streamed request, llama-server sends the headers after the full generation. A model server failure during generation is a "connect" failure, so the router retries the full request and ejects the backend (`router/internal/proxy/server.go`). |
+| 2 | [docs/design/router.md](docs/design/router.md), section 5 | (Fixed.) The document did not give the non-streamed case. Section 5 now gives it, and section 5a gives the timeouts. | For a non-streamed request, llama-server sends the headers after the full generation. A model server failure or a request timeout during generation occurs before the first byte. Thus the router retries the full request and ejects the backend (`router/internal/proxy/server.go`). |
 | 3 | `deploy/cloudbuild.yaml` and [docs/design/deploy.md](docs/design/deploy.md), "Images and Cloud Build" | BuildKit is necessary because the Dockerfiles use cache mounts. | Only `docker/scaler/Dockerfile` uses `RUN --mount=type=cache`. BuildKit is still necessary for `--platform=$BUILDPLATFORM` and the per-Dockerfile `.dockerignore` files. |
 | 4 | [docs/design/model-server.md](docs/design/model-server.md), "Configuration" | "The Kubernetes manifest will set the same variables." | The manifest sets `LLAMA_ARG_THREADS`, `LLAMA_ARG_N_PARALLEL`, `LLAMA_ARG_CTX_SIZE` and `LLAMA_ARG_ENDPOINT_METRICS`. The other values (`CONT_BATCHING`, `KV_UNIFIED`, `CACHE_RAM`) come from the image `ENV`. We changed the sentence to the present tense. |
 | 5 | [docs/design/router.md](docs/design/router.md), section 3 and section 10 | Each router replica balances its own share, and the hash ring is the same in all replicas. | Correct for routing. But the scaler reads `/internal/load` from one router through the Service. With two router replicas, the scaler sees only part of the demand. Thus `deploy/base/router.yaml` has exactly one replica. |
@@ -866,8 +866,8 @@ We compared the design documents with the code. Where they are different, the co
 |---|---|---|
 | One router replica | The router is a single point of failure. A router restart loses the queues and the running streams. | 5.2, 9 |
 | The load is the view of one router | With more router replicas, each replica balances only its own requests. The scaler reads only one router. | 5.3, 7 |
-| Early binding to a backend | A queued request stays on its backend. It does not move when a different backend becomes free, or when its backend becomes unhealthy. | 5.4 |
-| No backend response timeout | A model server that accepts a request but never answers keeps that request until the client stops. | 6 |
+| Early binding to a backend | A queued request stays on its backend. It does not move when a different backend becomes free. It moves only when its backend leaves the routing set (ejected, unhealthy or removed). | 5.4 |
+| Fixed backend timeouts | The first-byte, stream-idle and request timeouts are the same for all requests. A very long prompt that takes more than 30 s of prompt processing fails with a stream-idle timeout. Increase `BACKEND_STREAM_IDLE_TIMEOUT` for long prompts. | 6 |
 | No retry after the first byte | A model server failure cuts the running streams. The client must retry. | 5.6 |
 | Cache locality from a key only | `prefix-hash` guesses the cache state from a hash. It does not know which prefixes each model server has. | 5.3 |
 | No request priority and no fairness between clients | One client can fill all queues. | 9 |
@@ -890,7 +890,7 @@ We compared the design documents with the code. Where they are different, the co
 | 6 | **Autoscaling on a TTFT SLO** | The user feels TTFT, not queue depth. | Keep queue depth as the fast signal. Add a slow rule: when the p95 TTFT is above the SLO for some minutes, add a replica, also if the queue is short. |
 | 7 | **KEDA and the HTTP add-on** | A supported component in place of our scaler. | KEDA Prometheus scaler on `router_backend_queue_depth` and `router_waiting_for_backend`, or the HTTP add-on interceptor in place of our cold-start hold. |
 | 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
-| 9 | **Backend response timeout** | Remove the effect of a model server that does not answer. | A timeout to the first byte for streamed requests. Move the queued requests of an unhealthy backend to the others. |
+| 9 | **Timeouts that depend on the prompt** (the fixed timeouts are done) | A long prompt needs more prompt-processing time than a short prompt. | Set the stream-idle limit for the first token from the prompt length. Use the measured prompt-processing speed. |
 | 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidate 1: a bounded internal queue that returns 503. The router already retries 503. Candidate 2: chunked prefill, so that a long prompt does not stop the decode of other slots. Candidate 3: an endpoint that gives the cached prefix hashes of each slot. The source build (5.15) can apply the patch. |
 | 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-2 nodes. |
 | 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
