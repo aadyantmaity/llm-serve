@@ -1,0 +1,18 @@
+# models are large; downloaded by scripts, never committed
+models/
+*.gguf
+# local builds
+third_party/llama.cpp/
+bin/
+*.test
+*.out
+# secrets / cluster creds: never commit
+*.kubeconfig
+kubeconfig*
+*-key.json
+*.pem
+.env
+# python
+__pycache__/
+.venv/
+.DS_Store
