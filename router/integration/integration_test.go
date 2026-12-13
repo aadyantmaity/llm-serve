@@ -373,3 +373,74 @@ func TestClientCancelStopsGeneration(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestHungBackendUnderLoad: one of three backends accepts requests and
+// never answers, but still passes /health. Under a burst of concurrent
+// streams, its running requests hit the first-byte timeout and are
+// retried, its queued requests are routed again when it is ejected, and
+// every client gets a complete answer. No slot leaks.
+func TestHungBackendUnderLoad(t *testing.T) {
+	hung, hungFake := func() (*httptest.Server, *fakellm.Server) {
+		f := fakellm.New(fakellm.Config{Name: "hung", Hang: true})
+		s := httptest.NewServer(f)
+		t.Cleanup(s.Close)
+		return s, f
+	}()
+	good, _ := startFakes(t, 2, fakellm.Config{TTFT: 20 * time.Millisecond, TokensPerSec: 200})
+	addrs := append(urls(good), hung.URL)
+
+	pool := backend.NewPool(t.Context(), backend.HealthConfig{Interval: 50 * time.Millisecond, Timeout: 200 * time.Millisecond},
+		backend.Limits{MaxInflight: 2, MaxQueue: 8})
+	pool.Update(addrs)
+	m := metrics.New()
+	s := proxy.NewServer(proxy.Options{
+		Pool: pool, Policy: &policy.LeastOutstanding{}, Metrics: m,
+		PrefixKeyBytes: 512, RetryAfter: time.Second, MaxRetries: 2, ColdStartTimeout: 5 * time.Second,
+		Timeouts: proxy.Timeouts{FirstByte: 300 * time.Millisecond, StreamIdle: time.Second},
+	})
+	router := httptest.NewServer(s.Handler())
+	defer router.Close()
+	h := &harness{t: t, pool: pool, server: s, metrics: m, url: router.URL}
+	h.waitHealthy(3)
+
+	const n = 24
+	results := make([]result, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = h.stream(context.Background(), 5)
+		}()
+	}
+	wg.Wait()
+
+	for i, r := range results {
+		if r.err != nil || r.status != 200 || !r.done || r.tokens != 5 || r.backend == hung.URL {
+			t.Errorf("request %d: %+v", i, r)
+		}
+	}
+	if hungFake.Requests.Load() == 0 {
+		t.Fatal("the hung backend got no requests; the test did not exercise it")
+	}
+	if got := testutil.ToFloat64(m.Timeouts.WithLabelValues("first_byte")); got < 1 {
+		t.Errorf("timeouts_total{first_byte} = %v, want >= 1", got)
+	}
+	if got := testutil.ToFloat64(m.Rerouted); got < 1 {
+		t.Errorf("rerouted_total = %v, want >= 1 (queued requests moved off the hung backend)", got)
+	}
+	t.Logf("hung backend requests=%d, first_byte timeouts=%v, rerouted=%v",
+		hungFake.Requests.Load(), testutil.ToFloat64(m.Timeouts.WithLabelValues("first_byte")), testutil.ToFloat64(m.Rerouted))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		l := getLoad(t, h.url)
+		if l.Inflight == 0 && l.Queued == 0 && l.WaitingForBackend == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slots leaked: %+v", l)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
