@@ -42,10 +42,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /src
-RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp . \
- && test "$(git rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
-
 # CPU flags, the important part:
 #   GGML_NATIVE=OFF         do not tune for the build machine's CPU
 #                           (-march=native), which can crash with SIGILL on
@@ -62,7 +58,14 @@ RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/
 #   LLAMA_USE_PREBUILT_UI=OFF  no web chat UI; we only serve the API.
 # With BACKEND_DL, the ggml target depends on every backend module, so
 # `--target llama-server` also builds all the CPU variant .so files.
-RUN cmake -S . -B build \
+#
+# Clone, compile and delete in ONE layer: only /out (~30 MB) stays in the
+# build cache, not the ~400 MB source + object tree. -j 4 caps compiler memory
+# and CPU so the build does not starve the rest of the machine.
+RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp /src \
+ && cd /src \
+ && test "$(git rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}" \
+ && cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_SHARED_LIBS=ON \
       -DGGML_NATIVE=OFF \
@@ -72,10 +75,11 @@ RUN cmake -S . -B build \
       -DLLAMA_USE_PREBUILT_UI=OFF \
       -DLLAMA_BUILD_TESTS=OFF \
       -DLLAMA_BUILD_EXAMPLES=OFF \
- && cmake --build build --config Release -j "$(nproc)" --target llama-server \
+ && cmake --build build --config Release -j 4 --target llama-server \
  && mkdir -p /out \
  && cp build/bin/llama-server /out/ \
- && cp -P build/bin/*.so* /out/
+ && cp -P build/bin/*.so* /out/ \
+ && cd / && rm -rf /src
 
 # ---- Stage 3: runtime ---------------------------------------------------------
 FROM ${DEBIAN_IMAGE}
