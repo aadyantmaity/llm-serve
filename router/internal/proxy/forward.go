@@ -31,9 +31,9 @@ type forwardResult struct {
 	// the client has already seen (part of) an answer.
 	committed bool
 	status    int
-	// ttfb is the time from the start of the attempt to the first body
-	// byte written to the client. Zero if no body byte was written.
-	ttfb time.Duration
+	// firstByte is when the first body byte was written to the client.
+	// Zero if no body byte was written.
+	firstByte time.Time
 	// err is an *errUpstream if !committed, else a mid-stream error
 	// (backend died or client went away). Nil on a clean finish.
 	err error
@@ -47,8 +47,6 @@ type forwardResult struct {
 // connection, and llama-server notices the closed socket and stops
 // generating tokens. That is how cancellation reaches the model.
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b *backend.Backend) forwardResult {
-	start := time.Now()
-
 	target := *b.URL
 	target.Path = strings.TrimSuffix(target.Path, "/") + r.URL.Path
 	target.RawQuery = r.URL.RawQuery
@@ -106,8 +104,8 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b 
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			if res.ttfb == 0 {
-				res.ttfb = time.Since(start)
+			if res.firstByte.IsZero() {
+				res.firstByte = time.Now()
 			}
 			if _, err := w.Write(buf[:n]); err != nil {
 				res.err = fmt.Errorf("write to client: %w", err)

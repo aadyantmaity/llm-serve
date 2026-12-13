@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
+	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
 )
 
 // maxBodyBytes caps the request body. The router keeps the whole body in
@@ -23,12 +25,14 @@ const maxBodyBytes = 8 << 20
 // Server is the router's HTTP handler.
 type Server struct {
 	backend   *backend.Backend
+	policy    string
 	transport http.RoundTripper
+	metrics   *metrics.Metrics
 }
 
 // NewServer returns a Server that sends every request to b.
-func NewServer(b *backend.Backend) *Server {
-	return &Server{backend: b, transport: NewTransport()}
+func NewServer(b *backend.Backend, policy string, m *metrics.Metrics) *Server {
+	return &Server{backend: b, policy: policy, transport: NewTransport(), metrics: m}
 }
 
 // NewTransport returns the HTTP transport used for backend requests.
@@ -63,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/completions", s.handleCompletion)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleCompletion)
+	mux.Handle("GET /metrics", s.metrics.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		// Liveness of the router process only. It must not depend on
 		// backends: with zero model servers (scale to zero) the router has
@@ -73,6 +78,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	s.metrics.InFlight.Inc()
+	defer s.metrics.InFlight.Dec()
+
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -84,11 +93,34 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	info := parseRequest(body)
+	status, backendAddr, firstByte := s.serve(w, r, body)
+
+	// Record the outcome. A client that hung up is counted as 499, like
+	// nginx does, so that client cancellations are not mistaken for
+	// router or backend errors.
+	if r.Context().Err() != nil {
+		status = 499
+	}
+	stream := strconv.FormatBool(info.Stream)
+	s.metrics.Requests.WithLabelValues(strconv.Itoa(status), s.policy, backendAddr).Inc()
+	s.metrics.Duration.WithLabelValues(s.policy, stream).Observe(time.Since(start).Seconds())
+	if !firstByte.IsZero() {
+		s.metrics.TTFB.WithLabelValues(s.policy, stream).Observe(firstByte.Sub(start).Seconds())
+	}
+}
+
+// serve sends the request to a backend and writes the response. It returns
+// the status sent to the client, the backend used ("none" if no backend
+// was reached) and the time of the first response body byte.
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) (status int, backendAddr string, firstByte time.Time) {
 	res := s.forward(w, r, body, s.backend)
 	if !res.committed {
 		slog.Warn("backend failed", "backend", s.backend.Addr, "err", res.err)
 		writeError(w, http.StatusBadGateway, "backend unavailable")
+		return http.StatusBadGateway, s.backend.Addr, time.Time{}
 	}
+	return res.status, s.backend.Addr, res.firstByte
 }
 
 // writeError writes an error in the OpenAI error shape, so OpenAI client

@@ -15,6 +15,7 @@ import (
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
 	"github.com/aadyantmaity/llm-serve/router/internal/config"
+	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
 	"github.com/aadyantmaity/llm-serve/router/internal/proxy"
 )
 
@@ -42,7 +43,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	mux := proxy.NewServer(b).Handler()
+	mux := proxy.NewServer(b, cfg.Policy, metrics.New()).Handler()
 
 	srv := &http.Server{
 		Addr:    cfg.ListenAddr,

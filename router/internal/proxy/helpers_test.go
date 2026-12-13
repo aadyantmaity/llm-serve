@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
+	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
 )
 
 func newTestServer(t *testing.T, addr string) *Server {
@@ -12,5 +13,5 @@ func newTestServer(t *testing.T, addr string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewServer(b)
+	return NewServer(b, "test", metrics.New())
 }
