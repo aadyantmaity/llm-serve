@@ -1,0 +1,8 @@
+# `gcloud builds submit` (make push) uploads the repository root to Cloud
+# Build. Upload only the directories that the three Dockerfiles use.
+# Most important: do not upload models/ (470 MB) or third_party/.
+/*
+!/docker/
+!/router/
+!/scaler/
+!/scripts/

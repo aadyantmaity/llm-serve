@@ -1,0 +1,50 @@
+# Cloud Build: builds the three images on amd64 machines and pushes them to
+# Artifact Registry. Run it through `make push`, not directly.
+#
+# Why Cloud Build and not a local `docker buildx --platform linux/amd64`:
+# the Mac is arm64. An amd64 compile of llama.cpp under QEMU emulation is
+# very slow and needs several GB of free disk. Cloud Build machines are
+# amd64, so the build is native there.
+#
+# Cost: the default machine (e2-standard-2) has a free tier of 2,500
+# build-minutes per month. The llama-server compile is the long step.
+# `make push BUILD_MACHINE=e2-highcpu-8` is faster but is not in the free tier.
+#
+# BuildKit is necessary: the Dockerfiles use --platform=$BUILDPLATFORM,
+# RUN --mount=type=cache and per-Dockerfile .dockerignore files.
+substitutions:
+  _REGISTRY: us-west1-docker.pkg.dev/llm-serving-517608/llm-serve
+  _TAG: dev
+
+steps:
+  # waitFor: ['-'] starts all three builds at the same time.
+  - id: router
+    name: gcr.io/cloud-builders/docker
+    env: [DOCKER_BUILDKIT=1]
+    args: [build, -f, docker/router/Dockerfile, -t, "${_REGISTRY}/router:${_TAG}", router]
+    waitFor: ["-"]
+
+  - id: scaler
+    name: gcr.io/cloud-builders/docker
+    env: [DOCKER_BUILDKIT=1]
+    args: [build, -f, docker/scaler/Dockerfile, -t, "${_REGISTRY}/scaler:${_TAG}", .]
+    waitFor: ["-"]
+
+  - id: llama-server
+    name: gcr.io/cloud-builders/docker
+    env: [DOCKER_BUILDKIT=1]
+    args: [build, -f, docker/llama-server/Dockerfile, -t, "${_REGISTRY}/llama-server:${_TAG}", .]
+    waitFor: ["-"]
+
+# Cloud Build pushes these images after all steps succeed.
+images:
+  - "${_REGISTRY}/router:${_TAG}"
+  - "${_REGISTRY}/scaler:${_TAG}"
+  - "${_REGISTRY}/llama-server:${_TAG}"
+
+# The llama.cpp compile can take more than the 10-minute default.
+timeout: 3600s
+
+options:
+  # Logs go only to Cloud Logging: no extra Cloud Storage bucket for logs.
+  logging: CLOUD_LOGGING_ONLY
