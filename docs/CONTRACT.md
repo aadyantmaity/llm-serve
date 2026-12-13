@@ -1,37 +1,57 @@
-# Component contract (router <-> scaler <-> model servers)
+# Component contract (router, scaler and model servers)
 
-Fixed up front so that components can be built in parallel. Change only with a note in DESIGN.md.
+This document gives the interfaces between the parts. We wrote it first, so that each part can be built at the same time. If you change an interface, write the change and the reason in DESIGN.md.
 
 ## Model server
-- `llama-server` (llama.cpp), model Qwen2.5-0.5B-Instruct GGUF Q4_K_M baked into the image at `/models/model.gguf`.
-- Listens on port **8080**. Health: `GET /health` (200 when the model is loaded, 503 while loading).
-- The router talks to it through llama-server's OpenAI-compatible `POST /v1/completions` (and `/v1/chat/completions`), streaming via SSE when `"stream": true`.
+- The model server is `llama-server` from llama.cpp.
+- The image contains the model file at `/models/model.gguf`. The model is Qwen2.5-0.5B-Instruct, GGUF Q4_K_M.
+- The model server listens on port **8080**.
+- `GET /health` gives 200 when the model is loaded. It gives 503 while the model loads.
+- The router uses the OpenAI-compatible endpoints `POST /v1/completions` and `POST /v1/chat/completions`.
+- When a request has `"stream": true`, the model server sends the response as SSE.
 
-## Router (Go module `github.com/aadyantmaity/llm-serve/router`)
-- Listens on **:8000** (API) and serves Prometheus metrics at `GET /metrics` on the same port.
-- Public API: `POST /v1/completions`, `POST /v1/chat/completions` (OpenAI-shaped, streaming supported), `GET /healthz`.
-- Backend discovery, selected by flags/env:
-  - `BACKENDS=http://a:8080,http://b:8080` static list (docker compose, tests)
-  - `BACKEND_DNS=llama-server-headless.llm-serve.svc.cluster.local:8080`: re-resolves the headless Service A records every 2s (Kubernetes)
-- `ROUTING_POLICY` = `round-robin` | `least-outstanding` | `prefix-hash` (consistent hashing with bounded load).
-- `GET /internal/load` returns JSON the scaler polls:
+## Router
+Go module: `github.com/aadyantmaity/llm-serve/router`
+
+- The router listens on port **8000**.
+- `GET /metrics` on port 8000 gives the Prometheus metrics.
+- Public API: `POST /v1/completions`, `POST /v1/chat/completions` and `GET /healthz`. The API has the OpenAI shape and supports streaming.
+- The router finds the model servers in one of two ways:
+
+  | Setting | Example | Use |
+  |---|---|---|
+  | `BACKENDS` | `http://a:8080,http://b:8080` | A fixed list for docker compose and tests. |
+  | `BACKEND_DNS` | `llama-server-headless.llm-serve.svc.cluster.local:8080` | Kubernetes. The router reads the A records of the headless Service each 2 seconds. |
+
+- `ROUTING_POLICY` has one of these values: `round-robin`, `least-outstanding` or `prefix-hash`. The `prefix-hash` policy uses consistent hashing with a load limit.
+- `GET /internal/load` gives this JSON. The scaler reads it.
   ```json
   {"queued": 3, "inflight": 4, "waiting_for_backend": 0, "healthy_backends": 2, "total_backends": 2}
   ```
-  - `queued`: requests waiting in per-backend queues
-  - `inflight`: requests currently being served by a backend
-  - `waiting_for_backend`: requests held because there are zero healthy backends (cold start / scale-from-zero)
-- When there are zero healthy backends, the router holds requests up to `COLD_START_TIMEOUT` (default 180s) and then returns 503.
-- When a backend's queue is full (`MAX_QUEUE_PER_BACKEND`), it returns **429** with a `Retry-After` header.
 
-## Scaler (Go module `github.com/aadyantmaity/llm-serve/scaler`)
-- Polls `ROUTER_LOAD_URL` (default `http://router.llm-serve.svc.cluster.local:8000/internal/load`) every `POLL_INTERVAL` (default 2s).
-- Scales Deployment `llama-server` in namespace `llm-serve` via the scale subresource (client-go).
-- 0 -> 1 immediately when `waiting_for_backend > 0`.
-- Exposes its own `/metrics` on **:9090**.
+  | Field | Meaning |
+  |---|---|
+  | `queued` | The number of requests in the queues of the model servers. |
+  | `inflight` | The number of requests that a model server processes now. |
+  | `waiting_for_backend` | The number of requests that wait because no model server is healthy. This occurs during a cold start. |
+
+- If no model server is healthy, the router keeps the request. It waits for a maximum of `COLD_START_TIMEOUT` (default 180 seconds). After this time, it gives 503.
+- Each model server has a queue with a maximum length of `MAX_QUEUE_PER_BACKEND`. When the queue is full, the router gives **429** with a `Retry-After` header.
+
+## Scaler
+Go module: `github.com/aadyantmaity/llm-serve/scaler`
+
+- The scaler reads `ROUTER_LOAD_URL` each `POLL_INTERVAL` (default 2 seconds). The default URL is `http://router.llm-serve.svc.cluster.local:8000/internal/load`.
+- The scaler changes the replicas of the Deployment `llama-server` in the namespace `llm-serve`. It uses the scale subresource through client-go.
+- When `waiting_for_backend` is more than 0 and there are 0 replicas, the scaler sets 1 replica immediately.
+- The scaler gives its Prometheus metrics on port **9090** at `/metrics`.
 
 ## Kubernetes names
-namespace `llm-serve`; Deployments `llama-server`, `router`, `scaler`; Services `llama-server-headless` (clusterIP: None), `router`.
+| Kind | Name |
+|---|---|
+| Namespace | `llm-serve` |
+| Deployments | `llama-server`, `router`, `scaler` |
+| Services | `llama-server-headless` (clusterIP: None), `router` |
 
 ## Images
 `us-west1-docker.pkg.dev/llm-serving-517608/llm-serve/{router,scaler,llama-server}:<tag>`
