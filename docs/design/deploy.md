@@ -26,7 +26,7 @@ Decisions:
 |---|---|
 | The file is `deploy/compose/compose.yaml`, not `compose.yaml` in the root. | All deployment files are in `deploy/`. The Makefile hides the `-f` path. |
 | Two named services, not `deploy.replicas: 2`. | The router needs a fixed `BACKENDS` list in compose. Two names give two stable URLs and one metric series for each backend. |
-| Each llama-server gets `cpus: 3` and `LLAMA_ARG_THREADS=3`. | The same values as on GKE. Thus a compose test uses the same thread settings. |
+| Each llama-server gets `cpus: 1.25` and `LLAMA_ARG_THREADS=1`. | The same values as one GKE pod. Thus a compose test uses the same thread settings. |
 | Grafana is in the `grafana` profile. | The default stack does not download the Grafana image. This is important on a host with little free disk. |
 | The host ports are variables (`ROUTER_PORT`, `PROMETHEUS_PORT`, `GRAFANA_PORT`). | Other programs on the host can use port 8000. |
 | `make compose-up` does not use `--build`. | Compose builds an image only when it is missing. A llama-server build takes approximately 6 minutes. |
@@ -71,23 +71,33 @@ Two scalers can cancel the decisions of each other (refer to `scaler.md`).
 - `kubernetes_sd_configs` needs a ClusterRole to list pods. DNS discovery needs no RBAC. Thus the pod has no ServiceAccount token.
 - The `configMapGenerator` adds a hash of the content to the ConfigMap name. A change of `prometheus.yml` thus restarts Prometheus.
 
-## Pod sizing on e2-standard-4
+## Pod sizing on e2-standard-2
 
-An e2-standard-4 has 4 vCPUs and 16 GB. Approximately 3.92 CPUs are allocatable.
-The GKE DaemonSets (kube-proxy, logging and metrics agents, CSI driver) request approximately 0.3 CPU.
+The free-trial account allows a maximum of 8 vCPUs at the same time (refer to "Free-trial limits"). Thus each llama node is an e2-standard-2.
 
-| Option | CPU for each pod | Threads | Fits on one node? | Result |
-|---|---|---|---|---|
-| **1 pod for each node (selected)** | 3 | 3 | Yes: 3 + 0.3 < 3.92 | One replica is one node. |
-| 2 pods for each node | 2 | 2 | No: 4 + 0.3 > 3.92 | |
-| 2 pods for each node | 1.5 | 1 | Yes | Each pod gets half the memory bandwidth. Decode is limited by memory bandwidth (refer to `model-server.md`). |
+An e2-standard-2 has 2 vCPUs and 8 GB. The 2 vCPUs are one physical core with 2 hyperthreads.
 
-We selected one pod for each node, with `requests = limits = 3 CPU` and `LLAMA_ARG_THREADS=3`. The reasons:
+| Item | CPU |
+|---|---|
+| Allocatable CPU of an e2-standard-2 (GKE reserves approximately 0.07) | 1.93 |
+| GKE DaemonSets on each node: kube-proxy (0.1), logging agent (approximately 0.1), metrics agent, CSI driver, ip-masq-agent | approximately 0.25 (an estimate) |
+| Free for the llama-server pod | approximately 1.68 |
+| **llama-server pod: `requests = limits = 1250m`** | **1.25** |
+| Margin | approximately 0.43 |
 
-- **Threads equal the CPU limit.** The llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait. Thus the thread count must not be more than the limit.
+We selected one pod for each node, with 1.25 CPU and `LLAMA_ARG_THREADS=1`. The reasons:
+
+- **One compute thread gets one full CPU.** The other 0.25 CPU is for the HTTP threads and the main loop of the server. Thus the CFS quota does not stop the compute thread.
+- **Threads must not be more than the CPU limit.** The llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
+- **The margin is large on purpose.** The DaemonSet requests are an estimate. If the real requests are larger than the free CPU, the pod stays Pending and a cold start never completes. After the first `make up`, run `kubectl describe node` on a llama node. If the margin is large, increase the pod CPU.
+- **The local benchmarks use the same shape.** They run 3 servers with 1 thread each. Thus the GKE numbers and the local numbers compare directly.
 - **The scaling unit is simple.** One more replica is one more node. The cluster autoscaler adds a node when a llama-server pod is Pending. It removes the node when the pod stops.
 - **Guaranteed QoS.** `requests` equal `limits` for CPU and memory. The kubelet evicts this pod last.
-- **Memory is 2 GiB.** The model is 491 MB (mmap). The KV cache is 96 MiB. The prompt cache has a limit of 512 MiB (`LLAMA_ARG_CACHE_RAM`). The idle server uses 385 MiB.
+- **Memory is 2 GiB.** The model is 491 MB (mmap). The KV cache is 96 MiB. The prompt cache has a limit of 512 MiB (`LLAMA_ARG_CACHE_RAM`). The idle server uses 385 MiB. An e2-standard-2 has approximately 6 GB allocatable memory.
+
+`--parallel` stays 4. Thus the router `MAX_INFLIGHT_PER_BACKEND` and the scaler `TARGET_PER_REPLICA` stay 4 also. These three values must always be equal.
+
+One thread gives less throughput for each pod than 3 threads. The 4 slots still share each read of the weights (continuous batching). Thus the throughput for each CPU is approximately the same.
 
 The router, the scaler and Prometheus request little CPU (0.2, 0.05 and 0.1). The router has no CPU limit, because CFS throttling adds latency to each token.
 
@@ -143,10 +153,10 @@ The base uses short image names (`router`, `scaler`, `llama-server`). Each overl
 |---|---|---|
 | Images | `llm-serve/<name>:dev`, loaded with `kind load` | `us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/<name>:<git commit>` |
 | `imagePullPolicy` | `IfNotPresent`. There is no registry. | Default (`IfNotPresent` for a fixed tag) |
-| llama-server CPU | request 1, limit 2, 2 threads | request 3, limit 3, 3 threads (base) |
+| llama-server CPU | request 1, limit 2, 2 threads | request 1.25, limit 1.25, 1 thread (base) |
 | llama-server memory | request 1 GiB, limit 1.5 GiB | 2 GiB (base) |
 | Node placement | One node for all pods | `nodeSelector` for the `llama` pool and a toleration for its taint |
-| Scaler `MAX_REPLICAS` | 3 | 4 (base) |
+| Scaler `MAX_REPLICAS` | 3 (base) | 3 (base) |
 | Scaler windows | scale-up 6 s, cooldown 20 s, idle-to-zero 60 s, startup grace 60 s | Code defaults: 10 s, 60 s, 5 min, 3 min |
 
 The kind overlay uses strategic merge patches for `env`. These patches merge the list by `name`. Thus the order of the base list is not important.
@@ -160,8 +170,8 @@ The goal is 0 model nodes when there is no traffic. But some pods must always ru
 | Option | Evaluation |
 |---|---|
 | **Two pools: a small always-on pool and an autoscaled llama pool with min 0 (selected)** | The llama nodes cost money only when a llama-server pod runs. The always-on cost is one small node. |
-| One e2-standard-4 pool with min 1 | The one node must hold the system pods (approximately 0.7 CPU), our small pods (0.35 CPU) and one llama-server pod (3 CPU). This is 4.05 CPU, more than 3.92. Also, this node never goes to 0. |
-| One e2-standard-4 pool with min 0 | It does not work. The system pods and the router need a node. Thus the autoscaler never removes the last node. |
+| One e2-standard-2 pool with min 1 | The one node must hold the system pods (approximately 0.7 CPU), our small pods (0.35 CPU) and one llama-server pod (1.25 CPU). This is 2.3 CPU, more than 1.93. Also, this node never goes to 0. |
+| One pool with min 0 | It does not work. The system pods and the router need a node. Thus the autoscaler never removes the last node. |
 | GKE Autopilot | It bills by pod request, so scale-to-zero is automatic. But it gives less control of the node type, and the cold start includes the Autopilot node provisioning. It is a good alternative. |
 
 The selected design:
@@ -169,7 +179,7 @@ The selected design:
 | Pool | Machine | Nodes | Taint | Runs |
 |---|---|---|---|---|
 | `system` | e2-standard-2 (2 vCPU, 8 GB) | 1, always on | none | GKE system pods, router, scaler, Prometheus |
-| `llama` | e2-standard-4 (4 vCPU, 16 GB) | autoscaled, 0 to `LLAMA_MAX_NODES` (4) | `workload=llama:NoSchedule` | only llama-server |
+| `llama` | e2-standard-2 (2 vCPU, 8 GB) | autoscaled, 0 to `LLAMA_MAX_NODES` (3) | `workload=llama:NoSchedule` | only llama-server |
 
 Why e2-standard-2 and not e2-medium for the system pool: an e2-medium has approximately 0.94 allocatable CPU. The GKE system pods request approximately 0.7 CPU. With our 0.35 CPU, the total is more than the node can hold.
 
@@ -177,27 +187,42 @@ The taint keeps all other pods off the llama nodes. Thus the autoscaler can remo
 
 `make up` sets `--autoscaling-profile optimize-utilization`. With this profile, the cluster autoscaler removes empty nodes faster than with the default profile (10 minutes).
 
+### Free-trial limits
+
+The billing account is a GCP free trial.
+
+| Limit | Effect on the design |
+|---|---|
+| A maximum of 8 vCPUs at the same time | 1 system node (2 vCPU) and a maximum of 3 llama nodes (6 vCPU). `make up` runs `check-vcpu` first. It refuses a configuration with more than 8 vCPUs (`VCPU_LIMIT`). |
+| 300 USD of credits. The credits expire on 2027-03-14. | All costs below come from the credits. A budget alert at 50 USD each month shows the spend before the credits are used. |
+| No GPUs | The GPU path (DESIGN.md, section 9) needs a paid account. |
+| Spot VMs | Not verified on a free-trial account. `SPOT` is 0 by default. |
+
+**Node upgrades.** By default, GKE adds one extra node (a surge node) during a node upgrade. With 3 llama nodes, that node is the ninth vCPU pair, and the upgrade fails on the quota. Thus `make up` sets `--max-surge-upgrade 0 --max-unavailable-upgrade 1` on both pools. An upgrade then stops one node before it creates the new node.
+
+The scaler `MAX_REPLICAS` (3) must be equal to `LLAMA_MAX_NODES` (3). With more replicas than nodes, the extra pods stay Pending.
+
 ### Hourly cost
 
-These are approximate us-west1 list prices. Check the GCP pricing pages before you run `make up`.
+These are approximate us-west1 list prices. Verify them on the GCP pricing pages before you run `make up`.
 
 | Item | On-demand | Spot |
 |---|---|---|
-| GKE cluster fee (zonal Standard) | 0.10 USD/h. The free tier credit (74.40 USD/month) covers one zonal cluster for each billing account. | same |
+| GKE cluster fee (zonal Standard) | 0.10 USD/h. The GKE free tier credit (74.40 USD/month) covers one zonal cluster for each billing account. | same |
 | `system` node, e2-standard-2 | 0.067 USD/h | not used |
-| `llama` node, e2-standard-4 | 0.134 USD/h | approximately 0.04 to 0.05 USD/h (the price changes) |
+| `llama` node, e2-standard-2 | 0.067 USD/h | approximately 0.02 USD/h (the price changes) |
 | 30 GB pd-balanced disk, for each node | 0.004 USD/h | same |
 | External IPv4 address, for each node | 0.005 USD/h | same |
 
 | State | On-demand | Spot llama pool |
 |---|---|---|
-| Idle: 0 llama nodes | approximately **0.08 USD/h** (2 USD/day) | same |
-| 1 llama node | approximately 0.22 USD/h | approximately 0.13 USD/h |
-| 4 llama nodes (the maximum) | approximately 0.65 USD/h | approximately 0.30 USD/h |
+| Idle: 0 llama nodes | approximately **0.07 USD/h** (1.70 USD/day) | same |
+| 1 llama node | approximately 0.14 USD/h | approximately 0.09 USD/h |
+| 3 llama nodes (the maximum) | approximately **0.27 USD/h** | approximately 0.13 USD/h |
 
-Add 0.10 USD/h if the free tier credit is not available. Artifact Registry storage (about 0.6 GB of images) costs a few cents each month.
+These totals are the VM prices. Add approximately 0.01 USD/h for each node for its disk and its IP address. Add 0.10 USD/h if the GKE free tier credit is not available. Artifact Registry storage (about 0.6 GB of images) costs a few cents each month.
 
-**Run `make down` at the end of every session.** The idle cluster still costs approximately 2 USD each day.
+**Run `make down` at the end of every session.** The idle cluster still costs approximately 1.70 USD each day.
 
 ### Spot VMs
 
@@ -206,6 +231,7 @@ Add 0.10 USD/h if the free tier credit is not available. Artifact Registry stora
 | Advantage | Disadvantage |
 |---|---|
 | Approximately 60 to 70% less cost for each llama node | Google can stop a Spot VM at any time, with 30 seconds of notice. |
+| | Spot VMs on a free-trial account are not verified. |
 | The workload has no state. A stopped pod loses only its running requests. | Spot capacity can be unavailable. Then the pod stays Pending. The router keeps requests for 180 s and then returns 503. |
 | | A preemption causes a cold start on a new node. |
 
@@ -301,7 +327,7 @@ The second run (`LOAD_PORT=28500 METRICS_PORT=29590`) passed:
 | CPU architecture | arm64 (Mac) | amd64 |
 | Nodes | One node for all pods | `system` pool and `llama` pool |
 | Scale from zero | The image is already on the node. Only the pod start and the model load. | The cluster autoscaler must add a node (approximately 1 minute), and the node must pull the image (approximately 10 to 20 s). |
-| llama-server CPU | 2 threads, limit 2, on Apple M-series cores | 3 threads, limit 3, on e2 vCPUs (slower cores) |
+| llama-server CPU | 2 threads, limit 2, on Apple M-series cores | 1 thread, limit 1.25, on e2 vCPUs (slower cores) |
 | Scaler windows | Short (60 s to zero) | Code defaults (5 minutes to zero) |
 | Images | `kind load`, no registry | Artifact Registry, built by Cloud Build |
 | Cost | Free | Refer to "Hourly cost" |

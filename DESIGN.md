@@ -35,7 +35,7 @@ Each component has a detailed design document. This document gives the summary a
 - Keep the latency of accepted requests in a known range. Refuse extra requests early with 429.
 - Change the number of model servers with the queue depth. The number can go from 0 to N and from N to 0.
 - Continue to serve requests when a model server fails.
-- Keep the cost low. The idle cluster costs approximately 0.08 USD each hour. Model nodes cost money only when there is traffic.
+- Keep the cost low. The idle cluster costs approximately 0.07 USD each hour. Model nodes cost money only when there is traffic. The GCP account is a free trial with a limit of 8 vCPUs.
 - Make each part small, so that one person can explain it and test it.
 - Each number that we publish comes from a script in `bench/`. The results are in `results/`.
 
@@ -86,7 +86,7 @@ flowchart LR
         prom[("Prometheus")]
     end
 
-    subgraph llama["GKE node pool 'llama': e2-standard-4, 0 to 4 nodes, tainted"]
+    subgraph llama["GKE node pool 'llama': e2-standard-2, 0 to 3 nodes, tainted"]
         ls1["llama-server pod 1<br/>Qwen2.5-0.5B, 4 slots"]
         ls2["llama-server pod 2"]
         lsn["llama-server pod N"]
@@ -216,9 +216,9 @@ Each decision has four parts: **Decision**, **Why**, **Alternatives considered**
 | 5.13 | The scale subresource and least-privilege RBAC | Scaler |
 | 5.14 | The model is in the image | Model server |
 | 5.15 | Build llama.cpp from source | Model server |
-| 5.16 | One model server on each e2-standard-4, threads equal to the CPU limit | Model server |
+| 5.16 | One model server with 1 thread on each e2-standard-2 | Model server |
 | 5.17 | `--parallel 4` and continuous batching | Model server |
-| 5.18 | Two node pools, and Spot as an option | Infrastructure |
+| 5.18 | Two node pools in 8 vCPUs, and Spot as an option | Infrastructure |
 | 5.19 | Cloud Build for the amd64 images | Infrastructure |
 | 5.20 | Metrics: TTFT and LLM-sized buckets | Observability |
 | 5.21 | Benchmark method | Measurement |
@@ -477,7 +477,7 @@ The scaler sets exactly 1 replica, not `ceil(waiting / 4)`. One replica stops th
 
 **Measured.** In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, our estimate is 1.5 to 2 minutes, because the cluster autoscaler must add a node. We did not measure it yet.
 
-**Why.** An idle e2-standard-4 node costs approximately 0.134 USD each hour and does no work. The router holds requests, so a cold start is slow but it is not an error.
+**Why.** An idle e2-standard-2 llama node costs approximately 0.067 USD each hour and does no work. The router holds requests, so a cold start is slow but it is not an error.
 
 **Alternatives considered.**
 
@@ -625,7 +625,7 @@ Two related rules in the manifests:
 | Reason | Details |
 |---|---|
 | Exact source pin | The build fails if the tag moves to a different commit. |
-| Control of the CPU flags | `GGML_NATIVE=OFF` prevents a `-march=native` binary that fails with SIGILL on a different CPU. `GGML_BACKEND_DL=ON` and `GGML_CPU_ALL_VARIANTS=ON` build one CPU backend for each feature level. At startup, ggml loads the best one, for example AVX2 on an e2-standard-4. |
+| Control of the CPU flags | `GGML_NATIVE=OFF` prevents a `-march=native` binary that fails with SIGILL on a different CPU. `GGML_BACKEND_DL=ON` and `GGML_CPU_ALL_VARIANTS=ON` build one CPU backend for each feature level. At startup, ggml loads the best one, for example AVX2 on an e2-standard-2. |
 | Smaller image | 524 MB, against 786 MB for the version based on the official image. The runtime has no Python and no ffmpeg. |
 | Patches | A change to llama.cpp (section 9) can apply a patch before the compile step. |
 
@@ -642,15 +642,17 @@ The builder stage clones, compiles and deletes the source in one `RUN` step. Onl
 
 **Tradeoff.** The build takes time: 5.6 minutes on an Apple M4, and longer on the default Cloud Build machine. We must also update the Debian base for security fixes.
 
-### 5.16 One model server on each e2-standard-4, threads equal to the CPU limit
+### 5.16 One model server with 1 thread on each e2-standard-2
 
-**Decision.** Each `llama-server` pod has `requests = limits = 3 CPU` and 2 GiB of memory. `LLAMA_ARG_THREADS` is 3. One pod uses one e2-standard-4 node. Details: [deploy.md](docs/design/deploy.md#pod-sizing-on-e2-standard-4) and [model-server.md](docs/design/model-server.md#threads-and-cores).
+**Decision.** Each `llama-server` pod has `requests = limits = 1250m CPU` and 2 GiB of memory. `LLAMA_ARG_THREADS` is 1. One pod uses one e2-standard-2 node. Details: [deploy.md](docs/design/deploy.md#pod-sizing-on-e2-standard-2) and [model-server.md](docs/design/model-server.md#threads-and-cores).
 
 **Why.**
 
-- **An e2-standard-4 has 4 vCPUs, which are 2 physical cores with 2 hyperthreads each.** Approximately 3.92 CPUs are allocatable. The GKE DaemonSets request approximately 0.3 CPU. Thus a pod of 3 CPU fits, and 2 pods of 2 CPU do not.
+- **The free trial allows 8 vCPUs.** The system node uses 2. Thus the llama pool has 6 vCPUs: 3 nodes of 2 vCPUs.
+- **The pod fits with a margin.** An e2-standard-2 has approximately 1.93 allocatable CPUs. The GKE DaemonSets request approximately 0.25 CPU (an estimate). Thus approximately 1.68 CPU is free, and the pod takes 1.25.
+- **One compute thread gets one full CPU.** The other 0.25 CPU is for the HTTP threads. Thus the CFS quota does not stop the compute thread.
 - **Threads must not be more than the CPU limit.** llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait.
-- **Decode is limited by memory bandwidth.** For each token, the CPU reads all the weights (approximately 0.46 GB). Two pods on one node divide the bandwidth. On the M4, 2 → 4 threads increased decode only from 51 to 73 tokens/s.
+- **The local benchmarks use the same shape** (3 servers with 1 thread each). Thus the GKE numbers and the local numbers compare directly.
 - **Guaranteed QoS.** `requests` equal `limits`, so the kubelet evicts this pod last.
 - **A simple scaling unit.** One more replica is one more node. The cluster autoscaler adds a node when a pod is Pending and removes it when the pod stops.
 - **Memory.** The model is 491 MB (mmap). The KV cache is 96 MiB. The prompt cache has a limit of 512 MiB. The idle server uses 385 MiB. 2 GiB gives a margin.
@@ -659,12 +661,12 @@ The builder stage clones, compiles and deletes the source in one `RUN` step. Onl
 
 | Option | Why not |
 |---|---|
-| 2 pods of 2 CPU on each node | Does not fit: 4 + 0.3 > 3.92. |
-| 2 pods of 1.5 CPU, 1 thread each | Fits, but each pod gets half the memory bandwidth and one thread. |
-| 4 threads with a 3-CPU limit | CFS throttling makes the latency irregular. |
-| A larger machine (e2-standard-8) with 2 pods | Larger scaling steps and a higher cost for each step. |
+| 1.5 CPU for each pod | Fits only if the DaemonSets use less than 0.43 CPU. A wrong estimate makes the pod stay Pending. |
+| 2 threads with a 1.25-CPU limit | CFS throttling makes the latency irregular. |
+| e2-standard-4 llama nodes, 3 threads | Before the free trial, this was the design. 2 llama nodes and the system node use 10 vCPUs, more than 8. |
+| 1 llama node of e2-standard-4 and 1 thread on each of 3 pods | Fewer nodes, but 3 pods on one node divide the memory bandwidth. Also, the node never goes below 4 vCPUs when one pod runs. |
 
-**Tradeoff.** Approximately 0.6 CPU of each llama node is not used. A scale-up on GKE needs a new node, which adds approximately one minute. The router has no CPU limit, because CFS throttling of the proxy adds latency to each token.
+**Tradeoff.** One thread gives less throughput for each pod than 3 threads. Approximately 0.4 CPU of each llama node is not used. After the first `make up`, examine the node with `kubectl describe node`, and increase the pod CPU if the margin is large. A scale-up on GKE needs a new node, which adds approximately one minute. The router has no CPU limit, because CFS throttling of the proxy adds latency to each token.
 
 ### 5.17 `--parallel 4` and continuous batching
 
@@ -691,44 +693,49 @@ The batching benchmark (`bench/run_batching.sh`) sweeps `--parallel` and the arr
 
 **Tradeoff.** A prompt plus output longer than 2048 tokens gets 400 from llama-server. If you change `--parallel`, also change `MAX_INFLIGHT_PER_BACKEND` in the router and `TARGET_PER_REPLICA` in the scaler.
 
-### 5.18 Two node pools, and Spot as an option
+### 5.18 Two node pools in 8 vCPUs, and Spot as an option
 
-**Decision.** GKE Standard, zonal, with two node pools. Details: [deploy.md](docs/design/deploy.md#gke-node-pools).
+**Decision.** GKE Standard, zonal, with two node pools. The total is a maximum of 8 vCPUs. Details: [deploy.md](docs/design/deploy.md#gke-node-pools).
 
-| Pool | Machine | Nodes | Taint | Runs |
-|---|---|---|---|---|
-| `system` | e2-standard-2 | 1, always on | none | GKE system pods, router, scaler, Prometheus |
-| `llama` | e2-standard-4 | 0 to 4, autoscaled | `workload=llama:NoSchedule` | `llama-server` only |
+| Pool | Machine | Nodes | vCPUs | Taint | Runs |
+|---|---|---|---|---|---|
+| `system` | e2-standard-2 | 1, always on | 2 | none | GKE system pods, router, scaler, Prometheus |
+| `llama` | e2-standard-2 | 0 to 3, autoscaled | 0 to 6 | `workload=llama:NoSchedule` | `llama-server` only |
 
 **Why.**
 
+- The GCP account is a free trial. It allows 8 vCPUs at the same time, and it has 300 USD of credits that expire on 2027-03-14. A budget alert at 50 USD each month shows the spend.
+- `make up` runs `check-vcpu` first. It refuses a configuration with more than 8 vCPUs.
+- Both pools use `--max-surge-upgrade 0 --max-unavailable-upgrade 1`. A surge node during an upgrade would be more than 8 vCPUs.
+- The scaler `MAX_REPLICAS` is 3, equal to the maximum number of llama nodes.
 - Some pods must always run: the GKE system pods, the router and the scaler. The router must hold requests at 0 replicas, and the scaler must see them.
 - The llama nodes cost money only when a model server runs.
 - The taint keeps all other pods off the llama nodes. Thus the cluster autoscaler can remove a llama node when its model server stops.
 - e2-medium is too small for the system pool. The GKE system pods request approximately 0.7 CPU, and an e2-medium has approximately 0.94 allocatable.
 - `--autoscaling-profile optimize-utilization` removes empty nodes faster than the default profile.
+- A free-trial account cannot use GPUs.
 
-**Cost** (approximate us-west1 list prices):
+**Cost** (approximate us-west1 list prices, VM prices only; verify before `make up`):
 
 | State | On-demand | Spot llama pool |
 |---|---|---|
-| Idle, 0 llama nodes | approximately 0.08 USD/h (2 USD/day) | same |
-| 1 llama node | approximately 0.22 USD/h | approximately 0.13 USD/h |
-| 4 llama nodes | approximately 0.65 USD/h | approximately 0.30 USD/h |
+| Idle, 0 llama nodes | approximately 0.07 USD/h (1.70 USD/day) | same |
+| 1 llama node | approximately 0.14 USD/h | approximately 0.09 USD/h |
+| 3 llama nodes | approximately 0.27 USD/h | approximately 0.13 USD/h |
 
-The GKE free tier credit pays the cluster fee of one zonal cluster. **Run `make down` at the end of every session.**
+Each node also costs approximately 0.01 USD/h for its disk and its IP address. The GKE free tier credit pays the cluster fee of one zonal cluster. **Run `make down` at the end of every session.**
 
-**Spot.** `make up SPOT=1` puts the llama pool on Spot VMs. They cost approximately 60 to 70% less. Google can stop a Spot VM with 30 s of notice. The model servers have no state, so a preemption loses only the running requests. The router and the scaler never use Spot, because the full service stops without them. Use on-demand VMs for latency benchmarks.
+**Spot.** `make up SPOT=1` puts the llama pool on Spot VMs. `SPOT` is 0 by default, because Spot on a free-trial account is not verified. Spot VMs cost approximately 60 to 70% less. Google can stop a Spot VM with 30 s of notice. The model servers have no state, so a preemption loses only the running requests. The router and the scaler never use Spot, because the full service stops without them. Use on-demand VMs for latency benchmarks.
 
 **Alternatives considered.**
 
 | Option | Why not |
 |---|---|
-| One e2-standard-4 pool with min 1 | The system pods, our pods and one model server need 4.05 CPU, more than 3.92. The node also never goes to 0. |
+| One e2-standard-2 pool with min 1 | The system pods, our pods and one model server need 2.3 CPU, more than 1.93. The node also never goes to 0. |
 | One pool with min 0 | The system pods and the router need a node, so the last node is never removed. |
 | GKE Autopilot | Billing by pod request makes scale to zero automatic. But it gives less control of the node type, and node provisioning is part of each cold start. A good alternative. |
 
-**Tradeoff.** The always-on node costs approximately 1.60 USD each day. A cold start from 0 llama nodes includes node creation.
+**Tradeoff.** The always-on node costs approximately 1.70 USD each day. A cold start from 0 llama nodes includes node creation. The maximum is 3 model servers, so the GKE tests cannot show more than 12 parallel slots.
 
 ### 5.19 Cloud Build for the amd64 images
 
@@ -828,7 +835,7 @@ Other choices:
 | Overload (more requests than the slots and queues can hold) | The router returns 429 with `Retry-After: 1`. After 10 s of high demand, the scaler adds up to 2 replicas. | `router_rejected_total{reason="queue_full"}`, `router_backend_queue_depth`, `scaler_decisions_total{reason="high_load"}` |
 | A model server fails during a stream | The router cannot retry. It aborts the client connection, so that the partial answer does not look complete. | `router_requests_total` with status 200 and a short duration, router log "backend failed after the response started" |
 | A llama node stops, or Google stops a Spot VM (30 s notice) | The pods on the node stop. `preStop: sleep 15` gives running requests time to complete. The new pod needs a new node, so the next requests can wait in the cold-start hold. | Node events, `router_backend_healthy`, `router_waiting_for_backend` |
-| No capacity for a new pod (Spot not available, 4 nodes reached) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
+| No capacity for a new pod (Spot not available, 3 nodes reached, or the 8-vCPU limit) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
 | The router stops | The full service stops (one replica). Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
 | The scaler stops | No autoscaling. The cluster keeps its size. At 0 replicas, requests wait 180 s and then get 503. | `up{job="scaler"}` = 0, no `scaler_decisions_total` increase |
 | The Kubernetes API fails, or a write gets Conflict | Read error: the scaler skips the tick. Write error: the next tick reads the state again and decides again. | `scaler_kube_api_errors_total`, scaler log |
@@ -882,7 +889,7 @@ We compared the design documents with the code. Where they are different, the co
 | 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
 | 9 | **Backend response timeout** | Remove the effect of a model server that does not answer. | A timeout to the first byte for streamed requests. Move the queued requests of an unhealthy backend to the others. |
 | 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidate 1: a bounded internal queue that returns 503. The router already retries 503. Candidate 2: chunked prefill, so that a long prompt does not stop the decode of other slots. Candidate 3: an endpoint that gives the cached prefix hashes of each slot. The source build (5.15) can apply the patch. |
-| 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-4 nodes. |
+| 11 | **Measure on GKE** | Replace the estimates. | Run `make push`, measure the cold start from 0 nodes, and run the benchmarks on e2-standard-2 nodes. |
 | 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
 
 ## 10. Interview cheat sheet
@@ -912,7 +919,7 @@ Scale-up needs demand above `4 × n` for 10 s. Scale-down needs demand at or bel
 Streams that started on it stop, and the client sees a reset, not a false `[DONE]`. Queued and new requests get a connection error, and the router retries them on a different backend and ejects the dead one immediately. In kind, we killed 1 of 3 pods under load, and 403 of 406 requests returned 200.
 
 **9. How did you size the CPU and the batching?**
-An e2-standard-4 has 2 physical cores with hyperthreads and approximately 3.92 allocatable CPUs. One pod of 3 CPU with 3 threads fits, and threads equal the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
+The free trial allows 8 vCPUs, so each llama node is an e2-standard-2 with approximately 1.93 allocatable CPUs. The DaemonSets use approximately 0.25. One pod of 1.25 CPU with 1 thread fits with a margin. Threads must not be more than the limit, because CFS throttling stops the llama.cpp thread barrier. Decode is limited by memory bandwidth, so 4 slots with continuous batching make 4 tokens for each read of the weights.
 
 **10. How do you know that your benchmark numbers are correct?**
 TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix. k6 uses an open arrival model, and each cell starts new servers and runs 3 times.
