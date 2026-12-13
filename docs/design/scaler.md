@@ -1,10 +1,14 @@
 # Scaler design
 
-The scaler is a small Go program (`scaler/`, module
-`github.com/aadyantmaity/llm-serve/scaler`). Every 2 seconds it reads the
-router's load from `GET /internal/load`, decides how many `llama-server`
-replicas we need, and sets `spec.replicas` of the `llama-server` Deployment
-through the scale subresource. It can scale to zero and back.
+The scaler is a small Go program in `scaler/`. Its module is `github.com/aadyantmaity/llm-serve/scaler`.
+
+Each 2 seconds, the scaler does these steps:
+
+1. It reads the load of the router from `GET /internal/load`.
+2. It calculates the number of `llama-server` replicas that are necessary.
+3. It sets `spec.replicas` of the `llama-server` Deployment through the scale subresource.
+
+The scaler can decrease the replicas to zero. It can also increase them from zero.
 
 ```
              GET /internal/load             GetScale / UpdateScale
@@ -14,373 +18,410 @@ through the scale subresource. It can scale to zero and back.
              "healthy_backends"}
 ```
 
+## Terms
+
+| Term | Meaning |
+|---|---|
+| demand | `queued + inflight + waiting_for_backend`, from the router |
+| target | `TARGET_PER_REPLICA`: the demand that one replica must carry |
+| scale-up | an increase of `spec.replicas` |
+| scale-down | a decrease of `spec.replicas` |
+| tick | one cycle of the control loop (each `POLL_INTERVAL`) |
+| window | a period of recent samples that a rule examines |
+| hold | a decision to keep the replica count the same |
+| flapping | a replica count that increases and decreases again and again |
+
 ## Code layout
 
-| Package | Job | I/O? |
+| Package | Function | I/O |
 |---|---|---|
-| `internal/policy` | `Decide()`: the whole algorithm, a pure function | none, not even the clock |
+| `internal/policy` | `Decide()`: the full algorithm, as a pure function | none, and no clock |
 | `internal/load` | HTTP poller for `/internal/load` | HTTP |
-| `internal/kube` | read/write replicas via `deployments/scale`, clientset setup | Kubernetes API |
+| `internal/kube` | read and write the replicas through `deployments/scale`; make the clientset | Kubernetes API |
 | `internal/controller` | the loop: read replicas, poll, decide, apply; sample history; metrics; logs | through interfaces |
-| `cmd/scaler` | env config, wiring, `/metrics`, signals | |
-| `cmd/fakeload` | test helper: a settable `/internal/load` | |
-| `e2e/kind.sh` | end-to-end run in kind | |
+| `cmd/scaler` | env configuration, wiring, `/metrics`, signals | |
+| `cmd/fakeload` | test helper: an `/internal/load` endpoint with values that you set | |
+| `e2e/kind.sh` | end-to-end test in kind | |
 
-The split exists so the part that matters most, the decision, can be tested
-with a plain table of inputs and outputs. `Decide` takes "now" as an argument
-and never sleeps or calls anything, so a test can describe "10 minutes of
-oscillating load" in a few lines and run it in microseconds.
+The decision is the most important part. Thus, it is a separate pure function.
+`Decide` gets "now" as an argument. It does not sleep, and it does not call other services.
+Thus, a test can describe 10 minutes of load in a few lines.
+The test then runs in microseconds.
 
 ## Signal: queue depth and in-flight requests, not CPU
 
-We scale on **demand = queued + inflight + waiting_for_backend**, from the
-router.
+The scaler uses demand from the router as its signal. It does not use CPU.
 
-CPU is a poor signal for this workload. llama.cpp inference is CPU-bound and
-uses all its threads for every token, so a replica serving one request already
-shows CPU near its limit. CPU is about the same at 2 concurrent requests and
-at 20. It tells us "the replica is busy", not "users are waiting". An HPA on
-CPU would either scale up as soon as there is any traffic or never, depending
-on the threshold.
+CPU is not a good signal for this workload:
 
-Queue depth is the signal users feel. Each `llama-server` replica has a fixed
-number of parallel slots (`--parallel 4`, see `model-server.md`). Up to 4
-requests per replica run at once; request 5 waits in a queue, and its latency
-grows with the queue. So "demand per replica above 4" means exactly "requests
-are queueing", and that is when we want another replica. That's why
-`TARGET_PER_REPLICA` defaults to the slot count.
+- llama.cpp inference is CPU-bound. It uses all its threads for each token.
+- Thus, a replica with one request already shows CPU near its limit.
+- CPU is approximately the same at 2 concurrent requests and at 20 concurrent requests.
+- CPU shows that "the replica is busy". It does not show that "users wait".
+- An HPA on CPU increases the replicas at the first request, or never. The threshold decides which.
 
-The router is the right place to measure it: it sees every request, including
-the ones it is holding because no backend exists yet (`waiting_for_backend`),
-which no per-pod metric could show.
+Queue depth is the signal that users feel.
+Each `llama-server` replica has a fixed number of parallel slots (`--parallel 4`, see `model-server.md`).
+A replica processes a maximum of 4 requests at the same time.
+Request 5 waits in a queue, and its latency increases with the queue length.
+Thus, "demand per replica above 4" means "requests wait in a queue". At that point, we need one more replica.
+For this reason, the default of `TARGET_PER_REPLICA` is the slot count.
+
+The router is the correct place for this measurement.
+The router sees each request. This includes the requests that it keeps because no backend exists (`waiting_for_backend`).
+A metric from a pod cannot show these requests.
 
 ## The algorithm
 
-`policy.Decide(Input, Config) Decision` applies these rules in order. The first
-one that applies wins. Each result carries a `reason` string, which is logged
-and counted in `scaler_decisions_total{reason}`.
+`policy.Decide(Input, Config) Decision` applies these rules in sequence. The first rule that applies gives the result.
+Each result has a `reason` string. The scaler writes the reason to the log and counts it in `scaler_decisions_total{reason}`.
 
-| # | Rule | Result | Reason |
+| # | Condition | Result | Reason |
 |---|---|---|---|
-| 1 | No samples (poller failed, or just restarted) | hold | `no_data` |
-| 2 | Spec is outside `[MIN_REPLICAS, MAX_REPLICAS]` | clamp | `below_min` / `above_max` |
-| 3 | Spec is 0 and the latest sample has any demand | **1, immediately** | `cold_start` |
-| 3b | Spec is 0 and no demand | hold | `idle_at_zero` |
-| 4 | Demand > target × replicas for **every** sample in the last `SCALE_UP_WINDOW`, and the window started after the last scale-up | `ceil(min demand in window / target)`, at most `+MAX_SCALE_UP_STEP` and at most `MAX_REPLICAS` | `high_load` |
-| 4b | ...but some replicas are not healthy yet and the last scale-up was less than `STARTUP_GRACE` ago | hold | `pods_starting` |
-| 4c | ...but already at `MAX_REPLICAS` | hold | `at_max` |
-| 5 | `MIN_REPLICAS` is 0 and demand was 0 for the whole `IDLE_TO_ZERO` | 0 | `idle_to_zero` |
-| 6 | Demand ≤ target × (replicas − 1) for the whole `SCALE_DOWN_COOLDOWN`, no scale event in that time, and replicas > max(MIN, 1) | replicas − 1 | `low_load` |
-| 7 | otherwise | hold | `steady` |
+| 1 | There are no samples (the poll failed, or the scaler started again) | hold | `no_data` |
+| 2 | The spec is not in the range `[MIN_REPLICAS, MAX_REPLICAS]` | the nearest limit | `below_min` / `above_max` |
+| 3 | The spec is 0 and the latest sample has demand | **1, immediately** | `cold_start` |
+| 3b | The spec is 0 and there is no demand | hold | `idle_at_zero` |
+| 4 | Demand > target × replicas in **all** samples of the last `SCALE_UP_WINDOW`, and the window started after the last scale-up | `ceil(minimum demand in window / target)`, with a maximum of `+MAX_SCALE_UP_STEP` and `MAX_REPLICAS` | `high_load` |
+| 4b | Rule 4 applies, but some replicas are not healthy and the last scale-up was less than `STARTUP_GRACE` ago | hold | `pods_starting` |
+| 4c | Rule 4 applies, but the spec is already `MAX_REPLICAS` | hold | `at_max` |
+| 5 | `MIN_REPLICAS` is 0 and demand was 0 for all of `IDLE_TO_ZERO` | 0 | `idle_to_zero` |
+| 6 | Demand ≤ target × (replicas − 1) for all of `SCALE_DOWN_COOLDOWN`, no scale event in that time, and replicas > max(MIN, 1) | replicas − 1 | `low_load` |
+| 7 | No other rule applies | hold | `steady` |
 
-"For the whole window" also means the history must reach back that far. A
-scaler that started 5 seconds ago does not know what happened 60 seconds ago,
-and it must not act as if the last 60 seconds were idle.
+A rule that examines a window also requires a sample history that is as long as the window.
+For example, a scaler that started 5 seconds ago does not know the load of 60 seconds ago.
+Thus, it must not think that the last 60 seconds were idle.
 
 ### Defaults
 
-| Env var | Default | Why |
+| Env var | Default | Reason |
 |---|---|---|
-| `ROUTER_LOAD_URL` | `http://router.llm-serve.svc.cluster.local:8000/internal/load` | contract |
-| `POLL_INTERVAL` | `2s` | same as the router's DNS refresh; fast enough for a cold start |
-| `POLL_TIMEOUT` | `1s` | must be < interval, so a hung router costs one tick |
-| `MIN_REPLICAS` | `0` | scale to zero is the default: an idle model replica costs money |
-| `MAX_REPLICAS` | `4` | cost ceiling for a small CPU node pool |
-| `TARGET_PER_REPLICA` | `4` | llama-server `--parallel` slots |
-| `MAX_SCALE_UP_STEP` | `2` | limits overshoot on a burst; we re-measure after each step |
-| `SCALE_UP_WINDOW` | `10s` | ignores single spikes, still reacts within ~10s |
-| `SCALE_DOWN_COOLDOWN` | `60s` | slow down: a removed replica costs a cold start to get back |
-| `IDLE_TO_ZERO` | `5m` | 1 → 0 makes the next user wait for a full cold start, so we wait longer |
-| `STARTUP_GRACE` | `3m` | = router `COLD_START_TIMEOUT`; after that, requests waiting for that pod have failed anyway |
-| `NAMESPACE` / `DEPLOYMENT` | `llm-serve` / `llama-server` | contract |
-| `METRICS_ADDR` | `:9090` | contract |
-| `LOG_LEVEL` | `info` | `debug` logs every tick |
-| `KUBECONFIG` | unset | only used outside a cluster |
+| `ROUTER_LOAD_URL` | `http://router.llm-serve.svc.cluster.local:8000/internal/load` | The contract gives this value. |
+| `POLL_INTERVAL` | `2s` | It is the same as the DNS refresh of the router. It is fast enough for a cold start. |
+| `POLL_TIMEOUT` | `1s` | It must be less than the interval. Thus, a router that does not answer costs only one tick. |
+| `MIN_REPLICAS` | `0` | Scale-to-zero is the default, because an idle model replica costs money. |
+| `MAX_REPLICAS` | `4` | This is the cost limit for a small CPU node pool. |
+| `TARGET_PER_REPLICA` | `4` | This is the number of `--parallel` slots in llama-server. |
+| `MAX_SCALE_UP_STEP` | `2` | It limits the overshoot after a burst. The scaler measures again after each step. |
+| `SCALE_UP_WINDOW` | `10s` | It ignores single spikes. The scaler still reacts in approximately 10 seconds. |
+| `SCALE_DOWN_COOLDOWN` | `60s` | A removed replica costs a cold start if we need it again. Thus, scale-down is slow. |
+| `IDLE_TO_ZERO` | `5m` | After 1 → 0, the next user waits for a full cold start. Thus, this window is the longest. |
+| `STARTUP_GRACE` | `3m` | It is equal to the router `COLD_START_TIMEOUT`. After that time, the waiting requests have failed. |
+| `NAMESPACE` / `DEPLOYMENT` | `llm-serve` / `llama-server` | The contract gives these values. |
+| `METRICS_ADDR` | `:9090` | The contract gives this value. |
+| `LOG_LEVEL` | `info` | At `debug`, the scaler writes each tick to the log. |
+| `KUBECONFIG` | not set | The scaler uses it only outside a cluster. |
 
-### Scale from zero is instant (rule 3)
+### Scale from zero is immediate (rule 3)
 
-When the Deployment is at 0, the router holds incoming requests (up to
-`COLD_START_TIMEOUT`, 180s) and reports them as `waiting_for_backend`. A user is
-blocked on us, and the pod still has to be scheduled, start, and load a 0.5B
-model. So any demand at zero means 1 replica on the very next tick, with no
-window. In the kind run below, 0 → 1 took about 1 second.
+At 0 replicas, the router keeps the incoming requests for a maximum of `COLD_START_TIMEOUT` (180 seconds).
+The router shows these requests as `waiting_for_backend`.
+A user waits for the scaler. Also, the pod must get a node, start, and load a 0.5B model.
+Thus, demand at zero gives 1 replica at the next tick, without a window.
+In the kind test below, 0 → 1 took approximately 1 second.
 
-We go to exactly 1, not `ceil(waiting/4)`. One replica is enough to stop the
-503 clock. Once it serves, the normal scale-up rule sees real queue numbers and
-adds more. The cold-start rule only has to be fast, not accurate.
+The scaler sets exactly 1 replica, not `ceil(waiting/4)`.
+One replica is sufficient to stop the 503 timeout.
+When that replica serves requests, rule 4 sees the real queue numbers. Then rule 4 adds more replicas if necessary.
+The cold-start rule must be fast. It does not have to be accurate.
 
-### Scale up: sustained, sized for the minimum
+### Scale-up: sustained, and sized for the minimum
 
-Rule 4 requires demand above target in **every** sample of the window, and it
-sizes for the **minimum** demand in the window, not the latest or the peak. A
-one-tick spike of 40 requests doesn't add 8 replicas; 10 seconds of at least 9
-requests adds enough for 9. The step cap (`MAX_SCALE_UP_STEP`) limits the damage
-if the measurement is wrong, and the next window measures again.
+Rule 4 requires demand above target in **all** samples of the window.
+It uses the **minimum** demand in the window to calculate the replica count. It does not use the latest value or the peak.
+For example, a spike of 40 requests in one tick does not add 8 replicas.
+But 10 seconds of 9 or more requests adds sufficient replicas for 9 requests.
+The step limit (`MAX_SCALE_UP_STEP`) limits the effect of a wrong measurement. The next window measures again.
 
-The window must also start after the last scale-up. Otherwise samples taken when
-we had fewer replicas would justify another scale-up on the very next tick.
+The window must also start after the last scale-up.
+If it does not, samples from a time with fewer replicas can cause a second scale-up at the next tick.
 
-### Cold-start interplay with the router
+### Cold start and the router
 
-Two things stop the scaler from piling on replicas while new ones start:
+Two mechanisms prevent too many scale-ups while new pods start:
 
-1. **Per-replica demand divides by `spec.replicas`, not by healthy backends.**
-   Pods that are still starting already count as capacity. If 12 requests are
-   queued on 1 healthy pod and we already asked for 3, demand per replica is 4,
-   which is not above target, so nothing happens.
-2. **`pods_starting` hold (rule 4b).** During a cold start the queue is inflated
-   because capacity we already ordered isn't serving yet. If we reacted to it
-   we would order more pods for load that the starting pods will absorb. So
-   while `healthy_backends < replicas` after a recent scale-up, we hold. The
-   hold ends after `STARTUP_GRACE`, so a pod that never becomes ready (crash
-   loop, unschedulable) can't freeze scaling forever.
+1. **The scaler divides demand by `spec.replicas`, not by the healthy backends.**
+   - Thus, pods that start are already capacity.
+   - Example: 12 requests wait on 1 healthy pod, and the spec is already 3.
+   - The demand per replica is 4. This is not above the target, so the scaler holds.
+2. **The `pods_starting` hold (rule 4b).**
+   - During a cold start, the queue is too long because the new capacity does not serve yet.
+   - A scale-up on this queue adds pods for load that the new pods will process.
+   - Thus, the scaler holds while `healthy_backends < replicas` after a recent scale-up.
+   - The hold stops after `STARTUP_GRACE`.
+   - Thus, a pod that never becomes ready (crash loop, no node) cannot stop all scaling.
 
-The router and the scaler meet at `waiting_for_backend`. The router holds
-requests instead of failing them and tells us it is doing so; we react to it in
-one tick. `healthy_backends` is the router's view (it health-checks the pods),
-which is what matters: a pod that is Running but still loading the model
-returns 503 on `/health` and isn't capacity yet.
+The router and the scaler connect through `waiting_for_backend`.
+The router keeps the requests and does not fail them. It also reports them to the scaler. The scaler reacts in one tick.
+`healthy_backends` comes from the health checks of the router.
+This is the correct value: a pod that is Running but still loads the model returns 503 on `/health`. It is not capacity yet.
 
-### Scale down: one step, slowly, with hysteresis
+### Scale-down: one step, slow, with hysteresis
 
-Scale-up and scale-down are deliberately asymmetric: **fast up, slow down.**
+Scale-up and scale-down are not symmetric. Scale-up is fast, and scale-down is slow:
 
-- Too few replicas: users wait in a queue now. Act within ~10s.
-- Too many replicas: we pay for an idle pod for a minute. And removing one we
-  then need again costs a cold start. So wait 60s, and remove one at a time.
+| Problem | Cost | Reaction |
+|---|---|---|
+| Too few replicas | Users wait in a queue now. | Increase the replicas in approximately 10 seconds. |
+| Too many replicas | We pay for an idle pod for one minute. If we remove a replica and need it again, we pay a cold start. | Wait 60 seconds. Remove one replica at a time. |
 
-The thresholds also differ (hysteresis). With `n` replicas and target `T`:
+The thresholds are also different (hysteresis). With `n` replicas and target `T`:
 
-- scale up when demand > `T × n`
-- scale down when demand ≤ `T × (n − 1)` for the whole cooldown
+- Scale-up occurs when demand > `T × n`.
+- Scale-down occurs when demand ≤ `T × (n − 1)` for the full cooldown.
 
-Why `n − 1`: after removing a replica, demand per replica is still ≤ `T`, so
-rule 4 can't fire. The scale-down itself can never cause a scale-up. Demand
-must really grow by more than one replica's worth (the gap between the two
-thresholds) to go back up. Without that gap, demand that hovers around a
-threshold would make the replica count go up and down every few ticks
-(flapping), and each "up" is a cold start. `TestNoFlapping` simulates 10 minutes
-of demand oscillating across the scale-up threshold and checks there are zero
-changes.
+The reason for `n − 1`:
 
-After any scale event, the next scale-down waits a full cooldown, so steps are
-at least 60s apart. Rule 6 never removes the last replica; only rule 5 does.
+- After the scaler removes a replica, the demand per replica is still ≤ `T`.
+- Thus, rule 4 cannot apply. A scale-down cannot cause a scale-up.
+- Demand must increase by more than the capacity of one replica before the next scale-up. This is the gap between the two thresholds.
+- Without the gap, demand near a threshold causes flapping. Each increase then costs a cold start.
+- `TestNoFlapping` simulates 10 minutes of demand that moves across the scale-up threshold. The test makes sure that the replica count does not change.
 
-### Scale to zero
+After each scale event, the next scale-down waits for a full cooldown. Thus, there are a minimum of 60 seconds between steps.
+Rule 6 never removes the last replica. Only rule 5 removes it.
 
-After `IDLE_TO_ZERO` (5 minutes) of exactly zero demand, go straight to 0 (from
-any count). One request in those 5 minutes resets the clock. This is the most
-expensive mistake in the other direction, since the next user pays a full cold
-start, so it has the longest window. Set `MIN_REPLICAS=1` to turn it off (for
-example, for a latency benchmark).
+### Scale-to-zero
 
-## Failing safe on missing data
+After 5 minutes (`IDLE_TO_ZERO`) of zero demand, the scaler sets 0 replicas. This occurs from any replica count.
+One request in those 5 minutes starts the period again.
+A wrong scale-to-zero costs the most, because the next user waits for a full cold start. Thus, this window is the longest.
+To disable scale-to-zero, set `MIN_REPLICAS=1`. For example, do this for a latency benchmark.
 
-The poller treats every failure the same way: network error, timeout, non-200,
-bad JSON, negative numbers. It is "no data". On a failed poll the controller
-**clears the whole sample history**, and `Decide` with no samples holds
-(`no_data`).
+## Safe behavior when data is missing
 
-Why clear the history and not just skip one sample: the windows assume samples
-with no gaps. If we kept 50 seconds of idle samples from before a 30-second
-outage, the first good sample after it would complete "60 seconds of idle" and
-we'd scale down using data with a hole in the middle. After clearing, every
-window fills again with fresh data before we act on it.
+The poller handles all failures in the same way. It reports "no data" for these failures:
 
-The result: **a router outage can delay a scale-down, but it can never cause
-one.** That is the safe direction. If the router is down, we can't tell "no
-traffic" from "can't see the traffic", and removing capacity during an incident
-makes the incident worse. The cost is that a scale-up also needs a fresh full
-window (10s) after an outage. Scale from zero still works on the first good
-sample.
+- network error
+- timeout
+- status other than 200
+- incorrect JSON
+- negative numbers
+
+After a failed poll, the controller **deletes the full sample history**.
+With no samples, `Decide` holds (`no_data`).
+
+The controller deletes the full history, not only one sample, because the windows must not have gaps.
+Example: the scaler has 50 seconds of idle samples before a 30-second outage.
+If the scaler keeps them, the first good sample after the outage completes "60 seconds of idle".
+The scaler then decreases the replicas with data that has a gap in the middle.
+After the history is deleted, each window must fill with new data before the scaler acts on it.
+
+The result: **a router outage can delay a scale-down, but it cannot cause a scale-down.**
+This is the safe direction. When the router is down, the scaler cannot know if there is no traffic or if it cannot see the traffic.
+Less capacity during an incident makes the incident worse.
+The cost: after an outage, a scale-up also needs a full new window (10 seconds).
+Scale from zero still works on the first good sample.
 
 ## Kubernetes: the scale subresource
 
-The actuator uses `GetScale`/`UpdateScale` on `deployments/scale` rather than
-updating the Deployment:
+The actuator uses `GetScale` and `UpdateScale` on `deployments/scale`. It does not update the Deployment object. The reasons:
 
-- **Least privilege:** RBAC can grant `update` on `deployments/scale` without
-  `update` on `deployments`. The scaler can change the replica count and
-  nothing else.
-- **Small blast radius:** a `Scale` object only has `spec.replicas`. A bug can't
-  overwrite the image, resources or anything owned by `kubectl apply`.
-- It's the same interface HPA, KEDA and `kubectl scale` use.
+- **Least privilege:** RBAC can give `update` on `deployments/scale` without `update` on `deployments`. The scaler can change the replica count and nothing else.
+- **Limited damage:** a `Scale` object has only `spec.replicas`. A bug cannot change the image, the resources, or other fields that `kubectl apply` sets.
+- **Standard interface:** HPA, KEDA and `kubectl scale` use the same interface.
 
-We read `spec.replicas`, not `status.readyReplicas`: spec includes pods that are
-starting, which is what the cold-start logic needs.
+The scaler reads `spec.replicas`, not `status.readyReplicas`.
+The spec includes the pods that start. The cold-start rules need this value.
 
-Writes send back the `resourceVersion` we read, so if someone else changed the
-Deployment in between, the API server rejects ours with a Conflict. We don't
-retry inside the tick. The next tick (2s later) re-reads and decides again with
-fresh data, which is safer than re-applying an old decision.
+Each write sends the `resourceVersion` that the scaler read.
+If a different client changed the Deployment after the read, the API server rejects the write with a Conflict.
+The scaler does not try again in the same tick.
+The next tick (2 seconds later) reads the state again and makes a new decision with new data.
+This is safer than a second write of an old decision.
 
-One deploy note: `kubectl apply` of a Deployment manifest that sets `replicas`
-will reset the count. The `llama-server` manifest should leave `replicas` out
-(or the scaler simply corrects it on the next tick).
+Deployment note: `kubectl apply` of a Deployment manifest with `replicas` sets the count to that value.
+Thus, do not put `replicas` in the `llama-server` manifest. If it is there, the scaler corrects the count at the next tick.
 
-Clientset: in-cluster config (the pod's ServiceAccount token) first, then a
-kubeconfig (`KUBECONFIG` or `~/.kube/config`) for local development and the kind
-test.
+The clientset uses the in-cluster configuration (the ServiceAccount token of the pod) first.
+If that is not available, it uses a kubeconfig (`KUBECONFIG` or `~/.kube/config`). This is for local development and the kind test.
 
 ## RBAC: least privilege
 
-`deploy/scaler-rbac.yaml` has a ServiceAccount `scaler`, a Role and a
-RoleBinding in `llm-serve`:
+`deploy/scaler-rbac.yaml` contains a ServiceAccount `scaler`, a Role and a RoleBinding in `llm-serve`:
 
 | apiGroup | resource | resourceNames | verbs |
 |---|---|---|---|
 | `apps` | `deployments/scale` | `llama-server` | `get`, `update` |
 | `apps` | `deployments` | `llama-server` | `get` |
 
-- A **Role**, not a ClusterRole: nothing outside the namespace.
-- **`resourceNames`**: only the `llama-server` Deployment. The scaler can't scale
-  the router or itself.
-- Only the **scale subresource** is writable. Even a compromised scaler can't
-  change the image, add a container, or mount a secret.
-- No list/watch, no pods, no secrets, no create/delete.
+- It is a **Role**, not a ClusterRole. It gives no permissions outside the namespace.
+- **`resourceNames`** names only the `llama-server` Deployment. The scaler cannot scale the router or itself.
+- Only the **scale subresource** is writable. A compromised scaler cannot change the image, add a container, or mount a secret.
+- There is no list, watch, create or delete permission. There is no access to pods or secrets.
 
-The kind test checks this for real with `kubectl auth can-i --as
-system:serviceaccount:llm-serve:scaler`: yes for get/update of
-`llama-server/scale`; no for updating the Deployment itself, scaling the router,
-listing pods, reading secrets, or anything in `default`. Then it runs the
-scaler with a token for that ServiceAccount, so the run also proves the Role
-grants enough.
+The kind test does a real check with `kubectl auth can-i --as system:serviceaccount:llm-serve:scaler`:
+
+| Action | Expected result |
+|---|---|
+| get and update `llama-server/scale` | yes |
+| update the `llama-server` Deployment | no |
+| scale the router | no |
+| list pods | no |
+| get secrets | no |
+| update `llama-server/scale` in `default` | no |
+
+Then the test runs the scaler with a token for that ServiceAccount. This shows that the Role gives sufficient permissions.
 
 ## Observability
 
-Logs are JSON (`log/slog`), one object per line. Every decision is logged with
-current, desired, reason and the load numbers. Changes of replicas or of reason
-are logged at `INFO`; a repeated hold with the same reason (for example
-`steady` every 2 seconds) is at `DEBUG` so the log stays readable
-(`LOG_LEVEL=debug` shows every tick).
+The logs are JSON (`log/slog`), with one object on each line.
+Each decision log has the current count, the desired count, the reason and the load numbers.
+A change of replicas or of reason goes to the log at `INFO`.
+A hold with the same reason as the tick before (for example, `steady` each 2 seconds) goes to the log at `DEBUG`. This keeps the log readable.
+To see each tick, set `LOG_LEVEL=debug`.
 
 Metrics on `:9090/metrics`:
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `scaler_desired_replicas` | gauge | last decision |
+| `scaler_desired_replicas` | gauge | the result of the last decision |
 | `scaler_current_replicas` | gauge | `spec.replicas` at the last tick |
 | `scaler_observed_demand` | gauge | queued + inflight + waiting at the last poll |
-| `scaler_decisions_total{reason}` | counter | one per tick |
-| `scaler_scale_events_total{direction}` | counter | successful changes, `up`/`down` |
+| `scaler_decisions_total{reason}` | counter | one for each tick |
+| `scaler_scale_events_total{direction}` | counter | successful changes, `up` or `down` |
 | `scaler_poll_errors_total` | counter | failed polls of the router |
-| `scaler_kube_api_errors_total` | counter | failed reads/writes of the scale subresource |
+| `scaler_kube_api_errors_total` | counter | failed reads or writes of the scale subresource |
 | `scaler_last_cold_start_timestamp_seconds` | gauge | Unix time of the last 0 → 1 |
 
-`reason` is a fixed set of strings, so the label has bounded cardinality.
+`reason` has a fixed set of values. Thus, the label has a limited cardinality.
 `/healthz` on the same port is for a liveness probe.
 
 ## Failure modes
 
-| Failure | What happens | Why that's OK |
+| Failure | Result | Why this is acceptable |
 |---|---|---|
-| Router down / slow / bad JSON | `no_data`, history cleared, replicas held. `scaler_poll_errors_total` goes up. | Never scale down blind (see above). With the router down, no requests reach the model servers anyway. |
-| API server errors on read | The tick is skipped (we don't know the current count). History is kept. | Nothing to decide without the current count; the next tick retries. |
-| API server errors / conflict on write | Logged, counted, `lastScaleUp`/`Down` not updated. | Next tick re-reads and decides again. |
-| Scaler crashes or restarts | The Deployment keeps its current replica count. The new process starts with empty history, so it won't scale down or up (except 0 → 1) until each window has filled again. | The cluster keeps serving at the last size; a crash can't cause a scale-down. The cost is that scale-to-zero waits 5 more minutes. |
-| Scaler is down for a long time | No autoscaling, no scale from zero: requests at 0 replicas wait 180s then get 503. | The real risk. Mitigation: liveness probe on `/healthz`, alert on `up{job="scaler"} == 0` and on `scaler_poll_errors_total` rate. With `MIN_REPLICAS=1` this failure only loses elasticity, not availability. |
-| Shutdown (SIGTERM) | Finish the current tick, stop, leave replicas as they are. | A scaler that is being upgraded must not take capacity away on its way out. |
-| Startup without RBAC or Deployment | Exits with an error at once (crash loop). | A clear crash loop is easier to notice than a pod logging "forbidden" every 2s. |
-| New pod never becomes ready | `pods_starting` holds scale-up for up to `STARTUP_GRACE`, then normal rules apply. | Don't keep asking for pods that can't start; don't freeze forever either. |
-| Someone runs `kubectl scale` | The scaler sees the new spec on the next tick and treats it as current. It may undo it later by the normal rules. | Use `MIN_REPLICAS`/`MAX_REPLICAS` to pin the size instead. |
+| The router is down or slow, or sends incorrect JSON | `no_data`. The history is deleted. The replicas do not change. `scaler_poll_errors_total` increases. | The scaler never decreases replicas without data. When the router is down, no requests get to the model servers. |
+| The API server fails on a read | The scaler skips the tick, because it does not know the current count. It keeps the history. | A decision needs the current count. The next tick tries again. |
+| The API server fails on a write, or returns a Conflict | The scaler writes a log and counts the error. It does not update the time of the last scale event. | The next tick reads the state again and makes a new decision. |
+| The scaler stops unexpectedly or starts again | The Deployment keeps its replica count. The new process starts with an empty history. It does not change the replicas (except 0 → 1) until each window is full again. | The cluster continues to serve at the last size. A crash cannot cause a scale-down. The cost: scale-to-zero waits 5 more minutes. |
+| The scaler is down for a long time | No autoscaling and no scale from zero. At 0 replicas, requests wait 180 seconds and then get 503. | This is the real risk. Mitigation: a liveness probe on `/healthz`, and alerts on `up{job="scaler"} == 0` and on the rate of `scaler_poll_errors_total`. With `MIN_REPLICAS=1`, this failure stops only the elasticity, not the service. |
+| Shutdown (SIGTERM) | The scaler completes the current tick and stops. It does not change the replicas. | A scaler that you upgrade must not remove capacity when it stops. |
+| Start without RBAC or without the Deployment | The scaler stops with an error immediately (crash loop). | A crash loop with a clear error is easier to see than a pod that logs "forbidden" each 2 seconds. |
+| A new pod never becomes ready | `pods_starting` holds scale-up for a maximum of `STARTUP_GRACE`. After that, the normal rules apply. | The scaler does not continue to ask for pods that cannot start. It also does not stop all scaling. |
+| A person runs `kubectl scale` | The scaler reads the new spec at the next tick and uses it as the current count. The normal rules can change it later. | To fix the size, use `MIN_REPLICAS` and `MAX_REPLICAS`. |
 
 ## Why a custom scaler, not HPA or KEDA
 
-- **HPA with CPU:** wrong signal (see above).
-- **HPA with custom/external metrics:** possible: export the router's queue
-  depth to Prometheus and install prometheus-adapter so HPA can read it. But
-  HPA can't scale to or from **zero** unless the `HPAScaleToZero` feature
-  gate is on, and it has been alpha for many releases, which is not something
-  to depend on in a managed cluster. Also, the 0 → 1 path would go through the
-  Prometheus scrape interval, the adapter and the HPA sync period (15s by
-  default), which adds tens of seconds to every cold start.
-- **KEDA:** supports scale to zero, and its **HTTP add-on** is the production
-  alternative: an interceptor proxy holds requests while scaling from zero,
-  which is the same thing our router does. For a production system I would use
-  KEDA (with the Prometheus scaler on the router's queue metric, or the HTTP
-  add-on) instead of maintaining this. Here we write our own because the
-  project is about understanding the parts: it's about 600 lines of Go without tests and comments, has no extra
-  cluster components (no CRDs, no operator, no adapter), it reads the router's
-  `waiting_for_backend` directly so 0 → 1 takes one poll, and every rule is
-  visible and unit tested.
+| Option | Evaluation |
+|---|---|
+| HPA with CPU | CPU is the wrong signal (see above). |
+| HPA with custom or external metrics | This is possible. Export the queue depth of the router to Prometheus, and install prometheus-adapter for HPA. But HPA can scale to zero and from zero only with the `HPAScaleToZero` feature gate. That gate is alpha for many releases, so a managed cluster must not depend on it. Also, the 0 → 1 path goes through the Prometheus scrape interval, the adapter and the HPA sync period (15 seconds by default). This adds tens of seconds to each cold start. |
+| KEDA | KEDA supports scale-to-zero. Its **HTTP add-on** is the production alternative. An interceptor proxy keeps requests during scale from zero, as our router does. |
+
+For a production system, I recommend KEDA. Use its Prometheus scaler on the queue metric of the router, or use the HTTP add-on.
+In this project, we wrote our own scaler because the goal is to understand the parts. The custom scaler has these properties:
+
+- It is approximately 600 lines of Go, without tests and comments.
+- It needs no additional cluster components: no CRDs, no operator, no adapter.
+- It reads `waiting_for_backend` from the router directly. Thus, 0 → 1 takes one poll.
+- Each rule is visible and has unit tests.
 
 ## More than one replica: leader election
 
-We run **1 replica** of the scaler. Two scalers would both read, decide and
-write; the resourceVersion check stops lost updates, but they could still
-undo each other's decisions, and each would have its own idea of "last scale
-event".
+We run **1 replica** of the scaler.
+Two scalers both read, decide and write.
+The `resourceVersion` check prevents lost updates. But the two scalers can still cancel the decisions of each other.
+Also, each scaler has a different time for the last scale event.
 
-To run more (for faster failover), I would use client-go's
-`tools/leaderelection` with a `coordination.k8s.io` Lease in `llm-serve`: every
-replica runs, only the Lease holder runs the control loop, and a standby takes
-over within the lease duration (~15s) if the leader dies. RBAC would add
-`get`/`create`/`update` on `leases` (with `resourceNames` for the update). The
-new leader starts with empty history, so the fail-safe rules above already
-cover the handover. For this project, a single replica restarted by the
-Deployment is good enough: while it restarts, the cluster keeps its current
-size.
+For faster failover with more replicas, I recommend this design:
+
+- Use `tools/leaderelection` from client-go with a `coordination.k8s.io` Lease in `llm-serve`.
+- All replicas run, but only the Lease holder runs the control loop.
+- If the leader stops, a standby replica becomes the leader in the lease duration (approximately 15 seconds).
+- Add RBAC for `get`, `create` and `update` on `leases`. Use `resourceNames` for `update`.
+- The new leader starts with an empty history. Thus, the safe-behavior rules above already cover the change of leader.
+
+For this project, one replica is sufficient. The Deployment starts it again if it stops. During that time, the cluster keeps its current size.
 
 ## Testing
 
-- `internal/policy`: a table test with one case per rule and edge case (no
-  data, clamping, instant cold start, exactly-at-threshold, a dip inside the up
-  window, sizing for the minimum, short history, step and max caps, starting
-  pods count as capacity, the `pods_starting` hold and its grace, the idle
-  window being reset by one request, the scale-down hysteresis band, a spike
-  inside the cooldown, cooldown after up and down events, the last-replica
-  rule, `MIN_REPLICAS`), plus `TestNoFlapping`. Coverage 98%.
-- `internal/load`: an `httptest` server for good JSON, unknown fields, non-200,
-  bad JSON, negative values, timeout, and connection refused.
-- `internal/kube`: `k8s.io/client-go/kubernetes/fake`. The fake's object tracker
-  can't turn a Deployment into a `Scale`, so the test adds reactors that do what
-  the API server does. The tests check get/set, the no-op case, that a Conflict
-  is returned without a retry, and that the only API calls are on
-  `deployments/scale` (what RBAC allows).
-- `internal/controller`: fake load source, fake target and a fake clock. A
-  lifecycle test (0 → 1 → 3 → 2 → 1 → 0), poll errors never scaling down
-  (including pre-outage data not counting after recovery), API read/write
-  errors, bounded history, and `Run` stopping on cancel.
-- `cmd/scaler`: config defaults, overrides and validation errors.
+| Package | Tests |
+|---|---|
+| `internal/policy` | A table test with one case for each rule and edge case. Plus `TestNoFlapping`. Coverage is 98%. |
+| `internal/load` | An `httptest` server: good JSON, unknown fields, status other than 200, incorrect JSON, negative values, timeout, connection refused. |
+| `internal/kube` | `k8s.io/client-go/kubernetes/fake` (see the note below). |
+| `internal/controller` | A fake load source, a fake target and a fake clock (see the list below). |
+| `cmd/scaler` | Configuration defaults, overrides and validation errors. |
+
+The `internal/policy` table includes these cases:
+
+- no data
+- limits for minimum and maximum
+- immediate cold start
+- demand exactly at the threshold
+- a low sample in the scale-up window
+- size from the minimum demand
+- a history that is too short
+- the step limit and the maximum
+- pods that start count as capacity
+- the `pods_starting` hold and its time limit
+- one request in the idle window
+- the scale-down hysteresis gap
+- a spike in the cooldown
+- the cooldown after a scale-up and after a scale-down
+- the rule for the last replica
+- `MIN_REPLICAS`
+
+Note on `internal/kube`: the object tracker of the fake clientset cannot change a Deployment into a `Scale`.
+Thus, the test adds reactors that do the same work as the API server.
+The tests check these items:
+
+- get and set
+- the case with no change
+- a Conflict is returned and the scaler does not try again
+- the only API calls are on `deployments/scale`, which is the RBAC permission
+
+The `internal/controller` tests include these items:
+
+- a lifecycle test (0 → 1 → 3 → 2 → 1 → 0)
+- poll errors never cause a scale-down
+- data from before an outage does not count after recovery
+- read errors and write errors of the API
+- the history has a size limit
+- `Run` stops when the context is cancelled
 
 `go vet ./...` and `go test -race ./...` pass.
 
-### End-to-end in kind
+### End-to-end test in kind
 
-`scaler/e2e/kind.sh` creates a kind cluster `llm-serve-test`, applies the
-namespace, `deploy/scaler-rbac.yaml` and a dummy `llama-server` Deployment
-(`pause` image, 0 replicas), checks RBAC with `auth can-i`, and runs the scaler
-on the host **as the scaler ServiceAccount** against `cmd/fakeload`. A small
-loop plays the router: it turns a "demand" number into the load JSON, using the
-Deployment's ready replicas as `healthy_backends` (and all demand as
-`waiting_for_backend` when none are ready). Short windows: poll 1s, up window
-5s, cooldown 15s, idle to zero 30s. The cluster is deleted at the end, also on
-failure.
+`scaler/e2e/kind.sh` does these steps:
 
-Timeline from the run on 2026-12-13 (seconds since the script started; cluster
-creation took the first ~95s):
+1. It creates a kind cluster `llm-serve-test`.
+2. It applies the namespace and `deploy/scaler-rbac.yaml`.
+3. It applies a dummy `llama-server` Deployment (`pause` image, 0 replicas).
+4. It checks RBAC with `auth can-i`.
+5. It runs the scaler on the host **as the scaler ServiceAccount**, against `cmd/fakeload`.
+6. It changes the demand through the phases below and checks the replica count after each phase.
+7. It deletes the cluster. It also does this after a failure.
 
-| t | Phase / event | spec.replicas | Scaler decision |
+A small loop does the work of the router.
+It changes a "demand" number into the load JSON. It uses the ready replicas of the Deployment as `healthy_backends`.
+When no replica is ready, all demand is `waiting_for_backend`.
+The test uses short windows: poll 1s, scale-up window 5s, cooldown 15s, idle to zero 30s.
+
+Timeline of the test on 2026-12-13. Times are seconds after the script started. The cluster creation used the first 95 seconds, approximately.
+
+| t | Phase or event | spec.replicas | Scaler decision |
 |---|---|---|---|
 | 97–107s | idle | 0 | `idle_at_zero` |
-| 107s | demand := 3 (all `waiting_for_backend`) | 0 → **1** within 1s | `cold_start` |
-| 108s | demand := 20 | 1 | `steady` (window not yet full) |
-| 115s | 20 requests on 1 replica for 5s | 1 → **3** (step cap 2) | `high_load` |
-| 120s | still overloaded, new pods ready | 3 → **4** (max) | `high_load` |
-| 120–145s | router killed for 25s, demand 0 (longer than the 15s cooldown) | **4 held** | `no_data` ×25, 25 poll errors |
-| 145s | router back, demand := 2 | 4 | `steady` |
-| 162s | 15s of fresh data, demand ≤ 12 | 4 → **3** | `low_load` |
+| 107s | demand := 3 (all `waiting_for_backend`) | 0 → **1** in 1s | `cold_start` |
+| 108s | demand := 20 | 1 | `steady` (window not full) |
+| 115s | 20 requests on 1 replica for 5s | 1 → **3** (step limit 2) | `high_load` |
+| 120s | load still too high, new pods ready | 3 → **4** (maximum) | `high_load` |
+| 120–145s | router stopped for 25s, demand 0 (longer than the 15s cooldown) | **4, no change** | `no_data` ×25, 25 poll errors |
+| 145s | router available again, demand := 2 | 4 | `steady` |
+| 162s | 15s of new data, demand ≤ 12 | 4 → **3** | `low_load` |
 | 178s | 15s later | 3 → **2** | `low_load` |
 | 193s | 15s later | 2 → **1** | `low_load` |
-| 193–203s | demand 2 on 1 replica | 1 held | `steady` |
+| 193–203s | demand 2 on 1 replica | 1, no change | `steady` |
 | 203s | demand := 0 | 1 | `steady` |
 | 233s | 30s of zero demand | 1 → **0** | `idle_to_zero` |
 
-Final metrics: `scale_events_total{up}=3, {down}=4`, `poll_errors_total=25`,
-`kube_api_errors_total=0`. Things to note:
+Final metrics: `scale_events_total{up}=3, {down}=4`, `poll_errors_total=25`, `kube_api_errors_total=0`.
 
-- The first scale-down after the outage came 15s after the router came back,
-  not right away: the pre-outage idle samples were discarded.
-- `pods_starting` didn't show up in this run because `pause` pods are ready in
-  1–2 seconds, faster than the 5s window. It is covered by the unit tests; with
-  the real model it will matter.
+Notes:
+
+- The first scale-down after the outage occurred 15 seconds after the router was available again. It did not occur immediately, because the scaler deleted the idle samples from before the outage.
+- `pods_starting` did not occur in this test. The `pause` pods become ready in 1–2 seconds, which is faster than the 5-second window. The unit tests cover this rule. With the real model, this rule is important.
