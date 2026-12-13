@@ -100,7 +100,7 @@ Method: the same as `bench/run_policies.sh`.
 
 All 18 cells: no 429, no 5xx, no broken streams and no connection errors.
 
-Mean of 3 runs, with the minimum and the maximum in brackets:
+Mean of 3 runs, with the minimum and the maximum in brackets. Each run has 24 to 40 requests (6 to 10 sessions). **Use the TTFT p50 and the cache hit ratio for conclusions.** The p99 is one of the slowest 1 or 2 requests of a run, so it is not robust (refer to the notes below).
 
 | Rate | Policy | TTFT p50 (s) | TTFT p99 (s) | Follow-up turn TTFT p50 (s) | Cache hit ratio | Served (req/s) |
 |---|---|---|---|---|---|---|
@@ -117,7 +117,7 @@ What the numbers show:
 - **round-robin sends the next turn to a different pod.** Thus each turn does a full prefill, and the TTFT p50 is approximately 28 s.
 - **prefix-hash** keeps a session on one pod. It has the highest cache hit ratio and the lowest TTFT p50.
 - **least-outstanding** is between the two. Its result changes much between the runs (2.2 to 15.4 s at 3/min). A follow-up turn gets the cache only when the pod of the earlier turn is also the least busy pod. This occurs by chance, not by design.
-- **The p99 is high for all policies (28 to 62 s).** The first turn of each session has no cache. Its prefill waits for the other slots on a one-thread CPU.
+- **The p99 is high for all policies (28 to 76 s), and it is not robust.** The first turn of each session has no cache. Its prefill waits for the other slots on a one-thread CPU. With 24 to 40 requests in a run, the p99 changes much between the runs. Example: prefix-hash at 3/min had a p99 of 31.6 s in one run and 62.7 s in a different run. Do not compare the policies with the p99.
 
 ## 4. Failure of one pod
 
@@ -178,8 +178,10 @@ What the numbers show:
 
 ## Caveats
 
+- **Few repetitions.** Policies: 3 runs for each cell. Batching: 2 runs. Failure: 3 runs. Cold start: 3 cold-node runs and 3 warm-node runs. The min..max ranges in the tables show the spread.
+
 - One cluster, one day, one zone. The CPU platform was Intel Broadwell on all nodes. Other e2 nodes can get AMD or newer Intel CPUs.
-- 3 repetitions for each cell (2 for batching). The min..max range shows the spread. It is not a confidence interval.
+- The min..max range is not a confidence interval.
 - k6 runs on the system node, next to the router. At these rates, k6 uses little CPU.
 - The failure analysis joins the k6 times (clock of the k6 pod) and the router samples (clock of the laptop). Both use NTP. We did not correct the difference.
 - The policy runner stopped once with SIGTERM (not from the test). We ran the 3 missing cells (rate 3/min, repetition 3) again and added them to the CSV.
