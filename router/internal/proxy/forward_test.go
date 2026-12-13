@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aadyantmaity/llm-serve/router/internal/policy"
 )
 
 // sseBackend streams n SSE events, waiting for a value on step before
@@ -155,4 +157,31 @@ func readEvent(t *testing.T, r *bufio.Reader) string {
 		t.Fatalf("want blank line after event, got %q, %v", blank, err)
 	}
 	return strings.TrimSuffix(line, "\n")
+}
+
+func TestPrefixHashRoutesSessionToSameBackend(t *testing.T) {
+	var bes []string
+	for i := 0; i < 3; i++ {
+		bes = append(bes, newBackend(t, func(w http.ResponseWriter, r *http.Request) {}).URL)
+	}
+	s := newTestServer(t, bes...)
+	s.policy = policy.NewPrefixHash(1.25)
+	eventuallyHealthy(t, s, 3)
+	router := httptest.NewServer(s.Handler())
+	defer router.Close()
+
+	served := map[string]int{}
+	for i := 0; i < 5; i++ {
+		req, _ := http.NewRequest("POST", router.URL+"/v1/completions", strings.NewReader(`{}`))
+		req.Header.Set("X-Session-ID", "abc")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		served[resp.Header.Get("X-Backend")]++
+	}
+	if len(served) != 1 {
+		t.Errorf("one session was served by %d backends: %v", len(served), served)
+	}
 }

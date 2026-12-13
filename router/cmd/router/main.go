@@ -17,6 +17,7 @@ import (
 	"github.com/aadyantmaity/llm-serve/router/internal/config"
 	"github.com/aadyantmaity/llm-serve/router/internal/discovery"
 	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
+	"github.com/aadyantmaity/llm-serve/router/internal/policy"
 	"github.com/aadyantmaity/llm-serve/router/internal/proxy"
 )
 
@@ -52,7 +53,16 @@ func run() error {
 	})
 	go disc.Run(ctx, pool.Update)
 
-	mux := proxy.NewServer(pool, cfg.Policy, metrics.New()).Handler()
+	pol, err := policy.New(cfg.Policy, cfg.PrefixHashLoadFactor)
+	if err != nil {
+		return err
+	}
+	mux := proxy.NewServer(proxy.Options{
+		Pool:           pool,
+		Policy:         pol,
+		Metrics:        metrics.New(),
+		PrefixKeyBytes: cfg.PrefixHashKeyBytes,
+	}).Handler()
 
 	srv := &http.Server{
 		Addr:    cfg.ListenAddr,

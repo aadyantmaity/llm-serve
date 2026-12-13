@@ -9,6 +9,7 @@ import (
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
 	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
+	"github.com/aadyantmaity/llm-serve/router/internal/policy"
 )
 
 var testHealth = backend.HealthConfig{Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond}
@@ -22,7 +23,12 @@ func newTestServer(t *testing.T, addrs ...string) *Server {
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 	pool.WaitForHealthy(ctx)
-	return NewServer(pool, "test", metrics.New())
+	return NewServer(Options{
+		Pool:           pool,
+		Policy:         &policy.RoundRobin{},
+		Metrics:        metrics.New(),
+		PrefixKeyBytes: 512,
+	})
 }
 
 // newBackend starts a test backend that answers /health with 200 and sends
@@ -35,4 +41,16 @@ func newBackend(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	s := httptest.NewServer(mux)
 	t.Cleanup(s.Close)
 	return s
+}
+
+// eventuallyHealthy waits until n backends of s are healthy.
+func eventuallyHealthy(t *testing.T, s *Server, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(s.pool.Healthy()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d backends healthy", len(s.pool.Healthy()), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

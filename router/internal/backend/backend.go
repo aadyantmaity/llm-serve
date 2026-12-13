@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sync/atomic"
 )
 
 // Backend is one llama-server replica.
@@ -15,6 +16,10 @@ type Backend struct {
 	// discovery updates.
 	Addr string
 	URL  *url.URL
+
+	// outstanding counts requests this router has sent to the backend
+	// and that have not finished.
+	outstanding atomic.Int64
 
 	// The fields below belong to the Pool and are guarded by Pool.mu.
 	healthy    bool
@@ -33,3 +38,15 @@ func New(addr string) (*Backend, error) {
 	}
 	return &Backend{Addr: addr, URL: u}, nil
 }
+
+// Load is the number of this router's requests outstanding on b. Routing
+// policies compare backends by it. It is a local view: with several router
+// replicas each one only sees its own requests, which is good enough to
+// spread load because every replica balances its own share.
+func (b *Backend) Load() int { return int(b.outstanding.Load()) }
+
+// Begin and End bracket one request to b.
+func (b *Backend) Begin() { b.outstanding.Add(1) }
+
+// End marks the end of a request started with Begin.
+func (b *Backend) End() { b.outstanding.Add(-1) }

@@ -10,11 +10,11 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
 	"github.com/aadyantmaity/llm-serve/router/internal/metrics"
+	"github.com/aadyantmaity/llm-serve/router/internal/policy"
 )
 
 // maxBodyBytes caps the request body. The router keeps the whole body in
@@ -23,18 +23,33 @@ import (
 // model's context window.
 const maxBodyBytes = 8 << 20
 
-// Server is the router's HTTP handler.
-type Server struct {
-	pool      *backend.Pool
-	next      atomic.Uint64 // round-robin counter (until routing policies exist)
-	policy    string
-	transport http.RoundTripper
-	metrics   *metrics.Metrics
+// Options configures a Server.
+type Options struct {
+	Pool    *backend.Pool
+	Policy  policy.Policy
+	Metrics *metrics.Metrics
+	// PrefixKeyBytes is the prompt prefix length used as routing key.
+	PrefixKeyBytes int
 }
 
-// NewServer returns a Server that sends requests to the backends in pool.
-func NewServer(pool *backend.Pool, policy string, m *metrics.Metrics) *Server {
-	return &Server{pool: pool, policy: policy, transport: NewTransport(), metrics: m}
+// Server is the router's HTTP handler.
+type Server struct {
+	opts      Options
+	pool      *backend.Pool
+	policy    policy.Policy
+	metrics   *metrics.Metrics
+	transport http.RoundTripper
+}
+
+// NewServer returns a Server.
+func NewServer(opts Options) *Server {
+	return &Server{
+		opts:      opts,
+		pool:      opts.Pool,
+		policy:    opts.Policy,
+		metrics:   opts.Metrics,
+		transport: NewTransport(),
+	}
 }
 
 // NewTransport returns the HTTP transport used for backend requests.
@@ -95,8 +110,8 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info := parseRequest(body)
-	status, backendAddr, firstByte := s.serve(w, r, body)
+	info := parseRequest(r, body, s.opts.PrefixKeyBytes)
+	status, backendAddr, firstByte := s.serve(w, r, body, info)
 
 	// Record the outcome. A client that hung up is counted as 499, like
 	// nginx does, so that client cancellations are not mistaken for
@@ -105,23 +120,26 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request) {
 		status = 499
 	}
 	stream := strconv.FormatBool(info.Stream)
-	s.metrics.Requests.WithLabelValues(strconv.Itoa(status), s.policy, backendAddr).Inc()
-	s.metrics.Duration.WithLabelValues(s.policy, stream).Observe(time.Since(start).Seconds())
+	pol := s.policy.Name()
+	s.metrics.Requests.WithLabelValues(strconv.Itoa(status), pol, backendAddr).Inc()
+	s.metrics.Duration.WithLabelValues(pol, stream).Observe(time.Since(start).Seconds())
 	if !firstByte.IsZero() {
-		s.metrics.TTFB.WithLabelValues(s.policy, stream).Observe(firstByte.Sub(start).Seconds())
+		s.metrics.TTFB.WithLabelValues(pol, stream).Observe(firstByte.Sub(start).Seconds())
 	}
 }
 
 // serve sends the request to a backend and writes the response. It returns
 // the status sent to the client, the backend used ("none" if no backend
 // was reached) and the time of the first response body byte.
-func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) (status int, backendAddr string, firstByte time.Time) {
-	all := s.pool.Healthy()
-	if len(all) == 0 {
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info requestInfo) (status int, backendAddr string, firstByte time.Time) {
+	candidates := s.pool.Healthy()
+	if len(candidates) == 0 {
 		writeError(w, http.StatusServiceUnavailable, "no healthy backends")
 		return http.StatusServiceUnavailable, "none", time.Time{}
 	}
-	b := all[s.next.Add(1)%uint64(len(all))]
+	b := s.policy.Pick(candidates, info.Key)
+	b.Begin()
+	defer b.End()
 	res := s.forward(w, r, body, b)
 	if !res.committed {
 		slog.Warn("backend failed", "backend", b.Addr, "err", res.err)

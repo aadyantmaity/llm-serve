@@ -27,7 +27,7 @@ func TestMetricsRecorded(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	if got := testutil.ToFloat64(s.metrics.Requests.WithLabelValues("200", "test", be.URL)); got != 3 {
+	if got := testutil.ToFloat64(s.metrics.Requests.WithLabelValues("200", "round-robin", be.URL)); got != 3 {
 		t.Errorf("requests_total{200} = %v, want 3", got)
 	}
 	if got := testutil.CollectAndCount(s.metrics.TTFB); got != 1 {
