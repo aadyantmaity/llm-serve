@@ -1,0 +1,14 @@
+# Prometheus for the compose stack. Static targets: compose has fixed names.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: router
+    static_configs:
+      - targets: ["router:8000"]
+
+  # llama-server serves /metrics because LLAMA_ARG_ENDPOINT_METRICS=1.
+  - job_name: llama-server
+    static_configs:
+      - targets: ["llama-1:8080", "llama-2:8080"]

@@ -1,0 +1,78 @@
+# Local stack: router + 2 llama-server replicas + Prometheus (+ optional Grafana).
+#
+#   make compose-up                  # or: docker compose -f deploy/compose/compose.yaml up -d
+#   make compose-up GRAFANA=1        # also start Grafana on :3000
+#   make compose-down
+#   ROUTER_PORT=18000 make compose-up    # if a host port is in use (also PROMETHEUS_PORT, GRAFANA_PORT)
+#
+# Why two named services (llama-1, llama-2) and not `deploy.replicas: 2`:
+#   the router takes a fixed BACKENDS list in compose. Two names give two
+#   stable URLs, and the router metrics then show one series per backend.
+#   In Kubernetes the router finds the pods through DNS instead (BACKEND_DNS).
+name: llm-serve
+
+# Settings that both llama-server replicas share (YAML anchor).
+x-llama: &llama
+  image: llm-serve/llama-server:dev
+  build:
+    context: ../..
+    dockerfile: docker/llama-server/Dockerfile
+  environment:
+    # Same value as the CPU limit below: more threads than CPUs makes the
+    # llama.cpp threads wait for each other (see docs/design/model-server.md).
+    LLAMA_ARG_THREADS: "3"
+    LLAMA_ARG_N_PARALLEL: "4"
+    LLAMA_ARG_ENDPOINT_METRICS: "1"
+  cpus: 3
+  mem_limit: 2g
+  restart: unless-stopped
+  # The image has a HEALTHCHECK on /health. The router does its own health
+  # checks, so it does not need depends_on: service_healthy.
+
+services:
+  llama-1:
+    <<: *llama
+  llama-2:
+    <<: *llama
+
+  router:
+    image: llm-serve/router:dev
+    build:
+      context: ../../router
+      dockerfile: ../docker/router/Dockerfile
+    environment:
+      BACKENDS: http://llama-1:8080,http://llama-2:8080
+      ROUTING_POLICY: least-outstanding
+      # Must match LLAMA_ARG_N_PARALLEL: one router slot per llama-server slot.
+      MAX_INFLIGHT_PER_BACKEND: "4"
+    ports:
+      - "127.0.0.1:${ROUTER_PORT:-8000}:8000"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    restart: unless-stopped
+
+  # Optional. Starts only with the "grafana" profile (make compose-up GRAFANA=1),
+  # so the default stack does not pull a large image.
+  grafana:
+    profiles: ["grafana"]
+    image: grafana/grafana:12.3.0
+    environment:
+      # Local demo only: no login.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on: [prometheus]
