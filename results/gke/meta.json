@@ -1,0 +1,169 @@
+{
+ "written_utc": "2026-12-13T20:38:18Z",
+ "cluster": {
+  "name": "llm-serve",
+  "location": "us-west1-a",
+  "version": "1.36.6-gke.1146000",
+  "autoscaling_profile": "OPTIMIZE_UTILIZATION",
+  "node_pools": [
+   {
+    "name": "default-pool",
+    "machine_type": "e2-standard-2",
+    "disk": "40 GB pd-balanced",
+    "spot": false,
+    "autoscaling": {}
+   },
+   {
+    "name": "llama",
+    "machine_type": "e2-standard-2",
+    "disk": "40 GB pd-balanced",
+    "spot": false,
+    "autoscaling": {
+     "enabled": true,
+     "locationPolicy": "BALANCED",
+     "maxNodeCount": 3
+    }
+   }
+  ]
+ },
+ "nodes": [
+  {
+   "name": "gke-llm-serve-default-pool-9949a0d9-rkzd",
+   "pool": "default-pool",
+   "machine_type": "e2-standard-2",
+   "cpu_platform": "Intel Broadwell",
+   "allocatable_cpu": "1930m",
+   "allocatable_memory": "6170228Ki",
+   "kernel": "6.12.114+",
+   "os_image": "Container-Optimized OS from Google",
+   "kubelet": "v1.36.6-gke.1146000",
+   "container_runtime": "containerd://2.2.7"
+  },
+  {
+   "name": "gke-llm-serve-llama-bb7e5aca-lgnq",
+   "pool": "llama",
+   "machine_type": "e2-standard-2",
+   "cpu_platform": "Intel Broadwell",
+   "allocatable_cpu": "1930m",
+   "allocatable_memory": "6170228Ki",
+   "kernel": "6.12.114+",
+   "os_image": "Container-Optimized OS from Google",
+   "kubelet": "v1.36.6-gke.1146000",
+   "container_runtime": "containerd://2.2.7"
+  },
+  {
+   "name": "gke-llm-serve-llama-bb7e5aca-sclq",
+   "pool": "llama",
+   "machine_type": "e2-standard-2",
+   "cpu_platform": "Intel Broadwell",
+   "allocatable_cpu": "1930m",
+   "allocatable_memory": "6170220Ki",
+   "kernel": "6.12.114+",
+   "os_image": "Container-Optimized OS from Google",
+   "kubelet": "v1.36.6-gke.1146000",
+   "container_runtime": "containerd://2.2.7"
+  },
+  {
+   "name": "gke-llm-serve-llama-bb7e5aca-xzlg",
+   "pool": "llama",
+   "machine_type": "e2-standard-2",
+   "cpu_platform": "Intel Broadwell",
+   "allocatable_cpu": "1930m",
+   "allocatable_memory": "6170220Ki",
+   "kernel": "6.12.114+",
+   "os_image": "Container-Optimized OS from Google",
+   "kubelet": "v1.36.6-gke.1146000",
+   "container_runtime": "containerd://2.2.7"
+  }
+ ],
+ "deployments": {
+  "llama-server": {
+   "image": "us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/llama-server:2a1159b",
+   "resources": {
+    "limits": {
+     "cpu": "1250m",
+     "memory": "2Gi"
+    },
+    "requests": {
+     "cpu": "1250m",
+     "memory": "2Gi"
+    }
+   },
+   "env": {
+    "LLAMA_ARG_THREADS": "1",
+    "LLAMA_ARG_N_PARALLEL": "4",
+    "LLAMA_ARG_CTX_SIZE": "8192",
+    "LLAMA_ARG_ENDPOINT_METRICS": "1"
+   }
+  },
+  "prometheus": {
+   "image": "prom/prometheus:v3.5.0",
+   "resources": {
+    "limits": {
+     "memory": "512Mi"
+    },
+    "requests": {
+     "cpu": "100m",
+     "memory": "256Mi"
+    }
+   },
+   "env": {}
+  },
+  "router": {
+   "image": "us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/router:2a1159b",
+   "resources": {
+    "limits": {
+     "memory": "256Mi"
+    },
+    "requests": {
+     "cpu": "200m",
+     "memory": "64Mi"
+    }
+   },
+   "env": {
+    "BACKEND_DNS": "llama-server-headless.llm-serve.svc.cluster.local:8080",
+    "ROUTING_POLICY": "least-outstanding",
+    "MAX_INFLIGHT_PER_BACKEND": "4",
+    "COLD_START_TIMEOUT": "180s",
+    "SHUTDOWN_TIMEOUT": "30s",
+    "BACKEND_STREAM_IDLE_TIMEOUT": "180s"
+   }
+  },
+  "scaler": {
+   "image": "us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/scaler:2a1159b",
+   "resources": {
+    "limits": {
+     "memory": "128Mi"
+    },
+    "requests": {
+     "cpu": "50m",
+     "memory": "32Mi"
+    }
+   },
+   "env": {
+    "ROUTER_LOAD_URL": "http://router.llm-serve.svc.cluster.local:8000/internal/load",
+    "MIN_REPLICAS": "0",
+    "MAX_REPLICAS": "3",
+    "TARGET_PER_REPLICA": "4"
+   }
+  }
+ },
+ "image_digests": [
+  "docker.io/grafana/k6@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276",
+  "docker.io/prom/prometheus@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996",
+  "us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/llama-server@sha256:c2e813794ccecac85b900426aea3ebc9f866498d3b48f007489383c02842f9d3",
+  "us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/router@sha256:1357577e55420c4fedab180ec783e72e403edce126daa336ac8130484ea7dfa5"
+ ],
+ "llama_system_info": "0.00.141.670 I srv    load_model: loading model '/models/model.gguf'\n0.01.174.054 I cmn          init: llama threadpool init, n_threads = 1\n0.01.420.966 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 2048, kv_unified = 'false'",
+ "k6": "grafana/k6:2.4.0 as a Job on the system node (deploy/k6/job.yaml)",
+ "notes": "Power-independent facts: cloud VMs, no laptop power or thermal state.",
+ "run": {
+  "IMAGE_TAG": "2a1159b",
+  "BUILD": "Cloud Build e2-standard-2 (default pool), 35.6 min total: llama-server 34.7, scaler 7.1, router 3.0 (parallel), push 0.9",
+  "CLUSTER_CREATED_UTC": "2026-12-13T19:49:27Z",
+  "LLAMA_THREADS": "1",
+  "LLAMA_PARALLEL": "4",
+  "LLAMA_CPU": "1250m request = limit",
+  "ROUTER_STREAM_IDLE_TIMEOUT": "180s"
+ }
+}
