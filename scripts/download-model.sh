@@ -45,8 +45,11 @@ if [[ -f "$OUT" ]]; then
 fi
 
 echo "downloading $URL"
-# -C - resumes a previous partial download of the .part file.
-curl -fL --retry 5 --retry-delay 2 -C - -o "${OUT}.part" "$URL"
+# -C - resumes a previous partial download of the .part file. Show a progress
+# bar only on a terminal; in `docker build` logs it would be thousands of lines.
+progress=(-sS)
+[[ -t 2 ]] && progress=(--progress-bar)
+curl -fL "${progress[@]}" --retry 5 --retry-delay 2 -C - -o "${OUT}.part" "$URL"
 
 actual="$(sha256_of "${OUT}.part")"
 if [[ "$actual" != "$SHA256" ]]; then
