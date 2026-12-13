@@ -1,0 +1,7 @@
+run,kind,start_utc,ttfb_s,total_s,http_code,scaler_decision_s,node_created_s,node_ready_s,pod_scheduled_s,image_pull_s,container_started_s,pod_ready_s,node_name
+1,cold_node,2026-12-13T19:59:15Z,90.652892,93.245335,200,1.7,48.9,49.9,49.9,28.2,80.9,84.9,gke-llm-serve-llama-bb7e5aca-sw95
+1,warm_node,2026-12-13T20:01:16Z,10.887427,12.423993,200,1.6,,,1.1,0.0,2.1,4.1,gke-llm-serve-llama-bb7e5aca-sw95
+2,cold_node,2026-12-13T20:03:08Z,84.736538,87.477166,200,1.6,47.0,48.0,48.0,27.9,81.0,84.0,gke-llm-serve-llama-bb7e5aca-hcrs
+2,warm_node,2026-12-13T20:05:07Z,4.421274,5.948188,200,1.1,,,0.7,0.0,1.7,2.7,gke-llm-serve-llama-bb7e5aca-hcrs
+3,cold_node,2026-12-13T20:06:45Z,84.206215,86.682621,200,1.1,45.5,46.5,46.5,27.5,77.5,80.5,gke-llm-serve-llama-bb7e5aca-27mc
+3,warm_node,2026-12-13T20:08:42Z,5.249366,6.803372,200,2.2,,,1.5,0.0,2.5,4.5,gke-llm-serve-llama-bb7e5aca-27mc
