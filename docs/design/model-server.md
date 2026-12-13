@@ -1,10 +1,8 @@
 # Model server design (llama-server + Qwen2.5-0.5B)
 
-The model server is a stock **llama.cpp `llama-server`** with one small model
-baked into its image. We don't write custom server code. The decisions are
-about which model, how it ships, and how the server is tuned.
+The model server is the standard llama.cpp `llama-server` program. The image contains one small model. We do not write server code. This document records the decisions about the model, the image and the server settings.
 
-| What | Value |
+| Item | Value |
 |---|---|
 | llama.cpp release | **`b13235`** (commit `6790357d4f99d81e3ead72b4e7f64e33467d6066`) |
 | Image base | `ghcr.io/ggml-org/llama.cpp:server-b13235` (multi-arch: amd64, arm64) |
@@ -30,42 +28,43 @@ docker build -f docker/llama-server/Dockerfile -t llama-server:dev .
 docker run --rm -p 8080:8080 llama-server:dev
 ```
 
-`-DLLAMA_OPENSSL=OFF`: on this Mac, CMake found an x86_64 OpenSSL in the
-legacy `/usr/local` Homebrew, and the arm64 link failed. HTTPS is only used for
-llama-server's built-in "download a model from a URL" feature, which we don't
-use, so we turn it off. The build takes about 2 minutes on an M4 with
-`-j 8 --target llama-server`.
+Why `-DLLAMA_OPENSSL=OFF`:
 
-## Configuration: every knob is an env var
+- On this Mac, CMake found an x86_64 OpenSSL in the old `/usr/local` Homebrew. The arm64 link failed.
+- llama-server uses HTTPS only to download models from a URL. We do not use that function.
+- Thus we disable OpenSSL.
 
-llama-server reads every flag from an environment variable as well
-(`--parallel` is `LLAMA_ARG_N_PARALLEL`, and so on; `llama-server --help` lists
-each one). We use that one mechanism everywhere. The local script, the
-Dockerfile `ENV` defaults and (later) the k8s manifest all set the same
-`LLAMA_ARG_*` names. So the batching benchmark can sweep parameters with
-`docker run -e ...` or a manifest patch and never rebuild. Command-line args
-still work too, because the image ENTRYPOINT is `llama-server` itself.
-If both are set, the command-line arg wins. This was checked in the container:
+The native build takes approximately 2 minutes on an Apple M4 (`-j 8 --target llama-server`).
+
+## Configuration: each setting is an environment variable
+
+llama-server reads each command-line flag from an environment variable also. For example, `--parallel` is `LLAMA_ARG_N_PARALLEL`. The output of `llama-server --help` shows the variable for each flag.
+
+We use this one method in all locations:
+
+- The local script sets `LLAMA_ARG_*` variables.
+- The Dockerfile sets the same variables as `ENV` defaults.
+- The Kubernetes manifest will set the same variables.
+
+Thus the batching benchmark can change a setting with `docker run -e ...` or with a manifest change. It does not need a new image. Command-line arguments also work, because the image ENTRYPOINT is `llama-server`. If a flag and its variable both have values, the flag has priority. We tested this in the container:
 `docker run -e LLAMA_ARG_N_PARALLEL=8 -e LLAMA_ARG_CTX_SIZE=16384 llama-server:dev --threads 2`
 logs `n_threads = 2`, `n_slots = 8, n_ctx_slot = 2048`.
 
-| Env var | Image default | Local default | Why |
+| Environment variable | Image default | Local default | Reason |
 |---|---|---|---|
-| `LLAMA_ARG_N_PARALLEL` | 4 | 4 | Number of slots, i.e. requests decoded together in one batch. |
-| `LLAMA_ARG_CTX_SIZE` | 8192 | 8192 | Total KV-cache tokens, **split across slots**: 2048 each. |
-| `LLAMA_ARG_CONT_BATCHING` | 1 | 1 | New requests join the running batch between decode steps (the default; set explicitly for clarity). |
-| `LLAMA_ARG_KV_UNIFIED` | 0 | 0 | One fixed KV partition per slot, so per-slot context is exactly ctx/parallel (see below). |
-| `LLAMA_ARG_THREADS` | 3 | auto | Compute threads. See "Threads vs cores". |
-| `LLAMA_ARG_N_GPU_LAYERS` | 0 | default (Metal) | Deployment target has no GPU. Set to 0 locally to mimic it. |
-| `LLAMA_ARG_CACHE_RAM` | 512 | default (8192) | Caps the host-RAM prompt cache in MiB (see "Surprises"). |
-| `LLAMA_ARG_ENDPOINT_METRICS` | 1 | 1 | Turns on Prometheus `/metrics` on the server. |
+| `LLAMA_ARG_N_PARALLEL` | 4 | 4 | The number of slots. One slot holds one request. The server decodes all active slots in one batch. |
+| `LLAMA_ARG_CTX_SIZE` | 8192 | 8192 | The total number of KV cache tokens. The server divides this number between the slots: 2048 tokens for each slot. |
+| `LLAMA_ARG_CONT_BATCHING` | 1 | 1 | A new request joins the active batch between two decode steps. This is the default. We set it to make the configuration clear. |
+| `LLAMA_ARG_KV_UNIFIED` | 0 | 0 | Each slot gets one fixed part of the KV cache. Thus the context for each slot is exactly ctx/parallel. |
+| `LLAMA_ARG_THREADS` | 3 | auto | The number of compute threads. Refer to "Threads and cores". |
+| `LLAMA_ARG_N_GPU_LAYERS` | 0 | default (Metal) | The deployment target has no GPU. Set 0 locally to copy the target behavior. |
+| `LLAMA_ARG_CACHE_RAM` | 512 | default (8192) | The maximum size of the prompt cache in host RAM, in MiB. Refer to "Surprises". |
+| `LLAMA_ARG_ENDPOINT_METRICS` | 1 | 1 | Enables the Prometheus `/metrics` endpoint on the server. |
 | `LLAMA_ARG_HOST` / `PORT` | 0.0.0.0 / 8080 | 127.0.0.1 / 8080 | |
 
-### KV cache per slot = ctx / parallel
+### KV cache for each slot = ctx / parallel
 
-llama-server allocates **one** KV cache of `--ctx-size` tokens and, with
-`kv_unified=false`, splits it evenly across the `--parallel` slots. The startup
-log shows it:
+llama-server allocates one KV cache of `--ctx-size` tokens. With `kv_unified=false`, it divides this cache equally between the `--parallel` slots. The startup log shows the division:
 
 ```
 llama_context: n_seq_max = 4
@@ -74,42 +73,29 @@ llama_context: n_ctx_seq = 2048        <- per slot
 llama_kv_cache: size = 96.00 MiB (2048 cells, 24 layers, 4/4 seqs), K (f16): 48.00 MiB, V (f16): 48.00 MiB
 ```
 
-Qwen2.5-0.5B has 24 layers and 2 KV heads (GQA) of dimension 64. One token's
-K+V in f16 is therefore `2 (K,V) x 24 x 2 x 64 x 2 bytes = 12 KiB`, and 8192
-tokens take **96 MiB**, which matches the log. That's tiny, so memory isn't
-what limits us. The tradeoff is **concurrency versus per-request length**: if
-you double `parallel` at a fixed ctx, each request's maximum prompt+output
-halves. A request that doesn't fit is rejected up front with HTTP 400 (shown
-below). It isn't truncated silently. When you raise `parallel` in the benchmark,
-raise `ctx` with it.
+The calculation of the KV cache size:
 
-In this llama.cpp version, *unified* KV (one shared pool that any slot can use)
-is turned on automatically only when `--parallel` is left on auto. We set it
-off explicitly so the ctx/parallel rule is predictable and easy to explain.
-Unified KV is a possible later optimization when request lengths vary a lot.
+- Qwen2.5-0.5B has 24 layers and 2 KV heads (GQA). Each head has dimension 64.
+- K and V for one token in f16 use `2 (K,V) x 24 x 2 x 64 x 2 bytes = 12 KiB`.
+- 8192 tokens use **96 MiB**. This value agrees with the log.
 
-### Threads vs cores
+96 MiB is small, so memory is not the limit. The limit is a balance between concurrency and request length. If you double `parallel` and keep the same ctx, the maximum prompt plus output for each request becomes half. The server rejects a request that is too long with HTTP 400 (example below). The server does not cut the request. When you increase `parallel` in the benchmark, increase `ctx` also.
 
-CPU token generation is mostly **memory-bandwidth bound**: each generated token
-reads all the weights once (about 0.46 GB here). Prompt processing (prefill) is
-more compute bound. Things we took into account:
+In this llama.cpp version, the server enables unified KV only when `--parallel` has the value auto. Unified KV is one shared pool that all slots use. We disable it, so the ctx/parallel rule is always true and easy to explain. Unified KV is a possible future improvement for requests with very different lengths.
 
-* **e2-standard-4 = 4 vCPUs = 2 physical cores x 2 hyperthreads.** Hyperthreads
-  share each core's SIMD units, so going from 2 to 4 threads helps a lot less
-  than 2x on the real target.
-* **Don't use more threads than the pod's CPU limit.** llama.cpp threads meet
-  at a barrier after every matmul. If the CFS quota throttles even one thread,
-  the whole step waits. That makes latency spiky and often *slower* than using
-  fewer threads. A 4-vCPU node only has about 3.9 allocatable CPUs, and
-  kube-system pods take some of that, so a llama-server pod realistically gets
-  a limit of about 3. Hence **`THREADS=3`** as the image default. The
-  benchmark should sweep 2/3/4 together with the pod CPU limit.
-* HTTP handling uses its own small thread pool and costs almost nothing next
-  to inference.
+### Threads and cores
 
-Measured on the M4 with CPU only (`N_GPU_LAYERS=0`), one request, 128
-generated tokens. This only shows the shape of the curve; the M4's cores are
-much faster than an e2 vCPU:
+On a CPU, token generation is mostly limited by memory bandwidth. For each generated token, the CPU reads all the weights one time (approximately 0.46 GB). Prompt processing (prefill) is mostly limited by compute.
+
+We used these facts to select the default:
+
+- **An e2-standard-4 has 4 vCPUs. These are 2 physical cores with 2 hyperthreads each.** Two hyperthreads use the same SIMD units. Thus 4 threads give much less than 2 times the speed of 2 threads.
+- **Do not use more threads than the CPU limit of the pod.** llama.cpp threads wait for each other at the end of each matrix multiplication. If the CFS quota stops one thread, all threads wait. Latency then becomes irregular, and frequently it is worse than with fewer threads.
+- A 4-vCPU node has approximately 3.9 allocatable CPUs. kube-system pods use part of this. Thus a llama-server pod gets a CPU limit of approximately 3. For this reason, the image default is **`THREADS=3`**.
+- The benchmark must test 2, 3 and 4 threads, each with a matching pod CPU limit.
+- HTTP processing uses a different small thread pool. Its cost is very small.
+
+We measured these values on the M4 with CPU only (`N_GPU_LAYERS=0`). Each test used one request and 128 generated tokens. The M4 cores are much faster than e2 vCPUs, so use only the shape of the data:
 
 | threads | prefill tok/s | decode tok/s |
 |---|---|---|
@@ -117,68 +103,39 @@ much faster than an e2 vCPU:
 | 3 | 156 | 64 |
 | 4 | 200 | 73 |
 
-Decode scales sub-linearly (2->4 threads gives 1.4x), which fits the
-bandwidth-bound picture. Prefill scales close to linearly.
+Decode speed increases less than the thread count: 2 to 4 threads gives 1.4 times the speed. This agrees with a memory-bandwidth limit. Prefill speed increases almost equally with the thread count.
 
 ## Model and quantization
 
-* **Qwen2.5-0.5B-Instruct**: the smallest current instruct model that still
-  writes coherent chat answers. The goal of the project is the *serving system*
-  (routing, batching, autoscaling, cold start), not answer quality. A 0.5B
-  model gives usable throughput on a 4-vCPU node with no GPU and keeps the
-  image and cold start small.
-* **Q4_K_M GGUF from the official Qwen repo**: about 4-bit weights. The file
-  is 3x smaller than f16 and decode is roughly 3x faster, because decode
-  is bandwidth bound. On small models the quality loss is small. We use the
-  publisher's own file, pinned to a commit and verified by sha256, so the
-  supply chain is easy to describe.
+- **Qwen2.5-0.5B-Instruct.** This is the smallest current instruct model that gives correct chat answers. The project examines the serving system: routing, batching, autoscaling and cold start. Answer quality is not the objective. A 0.5B model gives usable throughput on a 4-vCPU node without a GPU. It also keeps the image small and the cold start short.
+- **Q4_K_M GGUF from the official Qwen repository.** The weights use approximately 4 bits. The file is 3 times smaller than f16. Decode is approximately 3 times faster, because decode speed depends on memory bandwidth. The quality loss is small for small models. We use the file from the publisher, with a pinned commit and a sha256 check. Thus the source of the model is clear.
 
-## Baking the model into the image
+## The model is in the image
 
-The three ways to get weights into a pod:
+There are three methods to put the weights into a pod:
 
-| Option | Cold start | Downsides |
+| Method | Cold start | Disadvantages |
 |---|---|---|
-| **Bake into image (chosen)** | Image pull only (node-local after the first pull) | Bigger image; a model change means a rebuild |
-| Init container downloads from HF/GCS | Pull + 470 MB download **on every new pod** | Depends on HF uptime and rate limits at scale-out time; slower |
-| PersistentVolume (ReadOnlyMany) | Fast mount | Extra infra (PV/PD/Filestore); RWO disks can't attach to several nodes |
+| **Put the model in the image (selected)** | Image pull only. After the first pull, the image is on the node. | The image is larger. A new model needs a new image. |
+| An init container downloads the model from HF or GCS | Image pull plus a 470 MB download **for each new pod** | Depends on HF availability and rate limits during scale-out. Slower. |
+| PersistentVolume (ReadOnlyMany) | Fast mount | More infrastructure (PV, PD or Filestore). An RWO disk cannot attach to many nodes. |
 
-Scale-from-zero cold start is something this project measures, so it matters.
-Baking makes a new replica on a node that already has the image start in
-seconds, with no network dependency. It's also the most reproducible option:
-the image digest pins server and model together. At 0.5B the cost is small
-(about 470 MB more in the image). For a 70B model you would switch to a volume
-or a node-local cache.
+This project measures the cold start from zero replicas, so cold start is important. With the model in the image, a new replica on a node that has the image starts in seconds. It needs no network. This method also gives the best reproducibility, because one image digest pins the server and the model together. For a 0.5B model, the cost is small: the image is approximately 470 MB larger. For a 70B model, use a volume or a cache on the node.
 
-The model is downloaded in a separate build stage that runs with
-`--platform=$BUILDPLATFORM`. GGUF files don't depend on the CPU architecture,
-so a multi-arch build downloads once, natively, and both the amd64 and arm64
-images copy the same verified file.
+A separate build stage downloads the model. This stage uses `--platform=$BUILDPLATFORM`. A GGUF file is the same for all CPU architectures. Thus a multi-arch build downloads the file one time, on the native platform. The amd64 image and the arm64 image copy the same verified file.
 
-## Official base image vs building from source
+## Official base image or build from source
 
-Chosen: `FROM ghcr.io/ggml-org/llama.cpp:server-b13235`.
+Selected: `FROM ghcr.io/ggml-org/llama.cpp:server-b13235`.
 
-* **Already multi-arch** (amd64 and arm64 manifests). Compiling in the
-  Dockerfile would mean compiling C++ under QEMU for the non-native arch, about
-  10x slower (tens of minutes per build).
-* **Portable CPU performance.** The official amd64 build uses
-  `GGML_BACKEND_DL` + `GGML_CPU_ALL_VARIANTS`: it ships kernels for each x86
-  feature level (AVX2, AVX-512, ...) and picks the best one at runtime. If we
-  built it ourselves we'd have to choose between `-march=native` (fast, but may
-  crash with SIGILL on a different GKE CPU generation) and a generic build
-  (safe but slow), or copy the upstream build setup.
-* **Same release as the local build** (one tag pin), and the image was built
-  by the upstream project's CI.
-* What we give up is control over compile flags. If the benchmark ever
-  needs a custom flag, the fallback is a two-stage source build pinned to the
-  same tag.
+- **The image is already multi-arch** (amd64 and arm64 manifests). A source build in the Dockerfile must compile C++ under QEMU for the other architecture. This is approximately 10 times slower (tens of minutes for each build).
+- **The image gives good CPU performance on all x86 CPUs.** The official amd64 build uses `GGML_BACKEND_DL` and `GGML_CPU_ALL_VARIANTS`. It contains kernels for each x86 feature level (AVX2, AVX-512 and others). At runtime, it selects the best kernel for the CPU. A source build must also solve this problem. `-march=native` is fast, but it can fail with SIGILL on a different GKE CPU generation. A generic build is safe but slow.
+- **The image uses the same release as the local build** (one tag pin). The CI of the upstream project built the image.
+- The disadvantage: we cannot control the compile flags. If the benchmark needs a special flag, the alternative is a two-stage source build with the same tag.
 
-## HTTP API (verified against b13235)
+## HTTP API (verified with b13235)
 
-All examples were run against `scripts/run-llama-local.sh`. Response
-`model` fields show the model *path*; llama-server ignores the request's
-`model` field, so the router can send anything.
+We ran all examples with `scripts/run-llama-local.sh`. The `model` field in each response shows the model *path*. llama-server ignores the `model` field in the request, so the router can send any value.
 
 ### `GET /health`
 
@@ -188,9 +145,13 @@ HTTP/1.1 200 OK
 {"status":"ok"}
 ```
 
-While the model is still loading it returns **503** with
-`{"error":{"message":"Loading model","type":"unavailable_error","code":503}}`.
-Before the listener is up, the TCP connection is refused. Both mean "not ready".
+| Server state | Result |
+|---|---|
+| The listener is not open | The TCP connection fails (refused). |
+| The model is loading | **503** with `{"error":{"message":"Loading model","type":"unavailable_error","code":503}}` |
+| The model is loaded | **200** with `{"status":"ok"}` |
+
+A refused connection and a 503 both mean "not ready".
 
 ### `POST /completion` (llama.cpp native API)
 
@@ -232,7 +193,7 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
  "id":"chatcmpl-ogMQ...","timings":{...}}
 ```
 
-### Streaming (`"stream": true`): exact SSE format
+### Streaming (`"stream": true`): the exact SSE format
 
 Response headers:
 
@@ -244,17 +205,14 @@ Content-Type: text/event-stream
 Transfer-Encoding: chunked
 ```
 
-Body framing, byte-exact:
+The body format, byte for byte:
 
-* Each event is exactly **one line `data: <compact JSON>\n` followed by an empty
-  line `\n`**, so events are separated by `\n\n`. Line endings are LF only
-  (no CR). There are no `event:`, `id:` or `retry:` fields and no `:` comment
-  or keep-alive lines.
-* There is one event per generated token, flushed right away.
-* The **OpenAI endpoints (`/v1/completions`, `/v1/chat/completions`) end with
-  `data: [DONE]\n\n`** after the last JSON chunk, then close the response.
-* The **native `/completion` endpoint does NOT send `[DONE]`**. Its last event
-  has `"stop": true`, and then the stream closes.
+- Each event is **one line `data: <compact JSON>\n` and one empty line `\n`**. Thus `\n\n` separates the events.
+- The line endings are LF only. There is no CR.
+- There are no `event:`, `id:` or `retry:` fields. There are no `:` comment lines and no keep-alive lines.
+- The server sends one event for each generated token. It sends each event immediately.
+- **The OpenAI endpoints (`/v1/completions`, `/v1/chat/completions`) send `data: [DONE]\n\n`** after the last JSON chunk. Then the server closes the response.
+- **The native `/completion` endpoint does not send `[DONE]`.** Its last event has `"stop": true`. Then the server closes the stream.
 
 `/v1/completions`, raw (`max_tokens: 4`):
 
@@ -273,9 +231,11 @@ data: [DONE]
 
 ```
 
-Final-chunk rules for `/v1/completions`: the last JSON chunk has empty `text`,
-a non-null `finish_reason` (`"length"` or `"stop"`), and includes `usage` and
-`timings` **even without `stream_options`**.
+The rules for the last chunk of `/v1/completions`:
+
+- `text` is empty.
+- `finish_reason` is not null. The value is `"length"` or `"stop"`.
+- The chunk contains `usage` and `timings`, **also when the request has no `stream_options`**.
 
 `/v1/chat/completions`, raw:
 
@@ -292,10 +252,12 @@ data: [DONE]
 
 ```
 
-Chat rules: the first chunk carries only `delta.role` (with `content: null`).
-The finish chunk has an empty `delta` and **no `usage`** unless the request sets
-`"stream_options":{"include_usage":true}`. In that case one more chunk comes
-before `[DONE]`, with `"choices":[]` and the `usage` object (OpenAI behaviour):
+The rules for `/v1/chat/completions`:
+
+- The first chunk contains only `delta.role`, with `content: null`.
+- The finish chunk has an empty `delta`.
+- By default, the finish chunk has **no `usage`**.
+- If the request sets `"stream_options":{"include_usage":true}`, the server sends one more chunk before `[DONE]`. This chunk has `"choices":[]` and the `usage` object. This is the OpenAI behavior.
 
 ```
 data: {"choices":[{"finish_reason":"length","index":0,"delta":{}}],...}
@@ -306,7 +268,7 @@ data: [DONE]
 
 ```
 
-Native `/completion` stream (no `[DONE]`):
+The native `/completion` stream (no `[DONE]`):
 
 ```
 data: {"index":0,"content":":\n\n","tokens":[1447],"stop":false,"id_slot":-1,"tokens_predicted":1,"tokens_evaluated":5}
@@ -319,33 +281,28 @@ data: {"index":0,"content":"","tokens":[],"id_slot":0,"stop":true,"model":"...",
 
 **Notes for a proxy:**
 
-* Pass bytes through and flush after every `\n\n`. Don't re-frame the stream.
-  For token counting, split on `\n\n`, strip `data: ` and stop at `[DONE]`.
-* Errors that happen *before* generation (bad JSON, prompt too long) arrive
-  as a normal non-SSE JSON body with a 4xx status, even when `stream: true`.
-  Check the status code and Content-Type before treating the body as SSE:
+- Send the bytes without change. Flush after each `\n\n`. Do not change the event format.
+- To count tokens, split the body at `\n\n`. Remove `data: ` from each event. Stop at `[DONE]`.
+- Some errors occur before generation starts, for example bad JSON or a prompt that is too long. For these errors, the server sends a normal JSON body with a 4xx status, not SSE. This is also true when `stream: true`. Examine the status code and the Content-Type before you read the body as SSE:
   ```
   400 {"error":{"code":400,"message":"request (3001 tokens) exceeds the available context size (2048 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":3001,"n_ctx":2048}}
   400 {"error":{"code":400,"message":"[json.exception.parse_error.101] ...","type":"invalid_request_error"}}
   ```
-* **The server queues requests itself; it doesn't reject them.** With
-  `parallel=4` and 6 concurrent requests, `/metrics` showed
-  `llamacpp:requests_processing 4` and `llamacpp:requests_deferred 2`. The
-  extra requests wait inside llama-server with no limit. This is why
-  admission control (`MAX_QUEUE_PER_BACKEND`, 429) belongs in the router.
+- **The server puts extra requests in a queue. It does not reject them.** We sent 6 concurrent requests with `parallel=4`. `/metrics` showed `llamacpp:requests_processing 4` and `llamacpp:requests_deferred 2`. The extra requests wait in llama-server, and the queue has no limit. For this reason, admission control (`MAX_QUEUE_PER_BACKEND`, 429) is in the router.
 
 ### Other useful endpoints
 
-* `GET /metrics` (Prometheus): `llamacpp:requests_processing`,
-  `llamacpp:requests_deferred`, `llamacpp:tokens_predicted_total`,
-  `llamacpp:prompt_tokens_total`, `llamacpp:predicted_tokens_seconds`, ...
-* `GET /slots`: per-slot state (`id`, `n_ctx`=2048, `is_processing`).
+- `GET /metrics` (Prometheus): `llamacpp:requests_processing`, `llamacpp:requests_deferred`, `llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total`, `llamacpp:predicted_tokens_seconds` and other metrics.
+- `GET /slots`: the state of each slot (`id`, `n_ctx`=2048, `is_processing`).
 
 ## Cold start
 
-A new replica becomes ready after **image pull** (skipped if the node
-already has the image), then **container start**, then **model load** (mmap of
-the GGUF plus KV/compute buffer allocation), and finally `/health` returns 200.
+A new replica becomes ready after these steps:
+
+1. **Image pull.** This step does not occur if the node already has the image.
+2. **Container start.**
+3. **Model load.** The server maps the GGUF file into memory (mmap) and allocates the KV and compute buffers.
+4. `/health` returns 200.
 
 **Image size**
 
@@ -355,57 +312,36 @@ the GGUF plus KV/compute buffer allocation), and finally `/health` returns 200.
 | Model layer | 491 MB uncompressed (~477 MB compressed; quantized weights barely compress) | same |
 | **Total `llama-server:dev`** (compressed content) | **793 MB** | **786 MB** |
 
-The model is about 60% of the image. The rest is mostly the official image's
-Ubuntu userland with Python. A slimmer base (distroless with only
-`llama-server` and its `.so` files) could save about 250 MB of pull. We
-skipped that for now, because it would mean building llama.cpp ourselves (see
-above).
+The model is approximately 60% of the image. Most of the remaining size is the Ubuntu files and Python in the official image. A smaller base (distroless with only `llama-server` and its `.so` files) can remove approximately 250 MB from the pull. We did not do this yet, because it needs a source build of llama.cpp (refer to the section above).
 
-**Measured container start to `/health` 200** (image already local; host
-page cache warm):
+**Measured time from container start to `/health` 200.** The image was local, and the model file was in the host page cache.
 
-| Image | Trials | Start to 200 |
+| Image | Tests | Start to 200 |
 |---|---|---|
-| linux/amd64, under QEMU/Rosetta emulation on the M4 | 3 | 1.19 s, 1.28 s, 1.16 s |
-| linux/arm64, native | | not measured yet: the local Docker store has a corrupted copy of the arm64 base layer (see commit history) |
-| native macOS build (`run-llama-local.sh`, CPU) for reference | several | 0.7 s warm, 16.5 s with a cold page cache |
+| linux/amd64, with QEMU/Rosetta emulation on the M4 | 3 | 1.19 s, 1.28 s, 1.16 s |
+| linux/arm64, native | | Not measured. The local Docker store has a damaged copy of the arm64 base layer. |
+| Native macOS build (`run-llama-local.sh`, CPU), for comparison | several | 0.7 s with the file in the page cache, 16.5 s without it |
 
-How it was measured: wall-clock from just before `docker run -d` until the
-first `GET /health` that returns 200 (polled every 50 ms). That includes
-creating the container. During the load window `/health` returns 503
-`Loading model`. Before that the connection is refused.
+The measurement method:
 
-**What this means for scale-from-zero on GKE (estimates, to be measured
-there):** with a warm page cache the model loads in about 1 s, so cold start
-is dominated by (1) the **image pull** on a node that doesn't have it yet:
-about 790 MB, roughly 10-20 s from Artifact Registry in the same region,
-including decompression; and (2) on a fresh node, **reading the 491 MB GGUF
-from the boot disk** into the page cache, a few seconds on pd-balanced. If a
-node already ran a replica, both mostly disappear: a pod that restarts on the
-same node is ready in about 1-2 s. That's also why we don't download the
-model at startup: that would add a 470 MB internet download (about 45-90 s in
-our tests, depending on HF throughput) to *every* new pod.
+- The time starts immediately before `docker run -d`. Thus it includes the creation of the container.
+- The script sends `GET /health` each 50 ms. The time stops at the first 200 response.
+- During the load, `/health` returns 503 `Loading model`. Before the load, the connection fails.
 
-`/health` only reports 200 once the model is fully loaded, so it is the right
-Kubernetes **readiness** probe. Use a generous `initialDelaySeconds` or a
-startupProbe for liveness so slow pulls and loads aren't killed.
+**Expected scale-from-zero behavior on GKE.** These are estimates. We will measure them on GKE.
+
+- With the model file in the page cache, the model loads in approximately 1 s.
+- On a node without the image, the **image pull** uses most of the time. The image is approximately 790 MB. From Artifact Registry in the same region, the pull and decompression take approximately 10-20 s.
+- On a new node, the server must **read the 491 MB GGUF file from the boot disk**. This takes some seconds on pd-balanced.
+- If a replica ran on the node before, these two costs are almost zero. A pod that restarts on the same node is ready in approximately 1-2 s.
+- For this reason, the pod does not download the model at startup. That download adds 470 MB from the internet to *each* new pod. In our tests, it took approximately 45-90 s, because the HF throughput changes.
+
+`/health` returns 200 only after the model is fully loaded. Thus `/health` is the correct Kubernetes **readiness** probe. For liveness, use a long `initialDelaySeconds` or a startupProbe. This prevents a kill during a slow pull or a slow load.
 
 ## Surprises
 
-* **"Q4_K_M" is mostly not Q4_K for this model.** The loader reports
-  `q5_0: 133, q8_0: 13, q4_K: 12, q6_K: 12` tensors, 6.16 bits/weight on
-  average. K-quants need tensor rows that are a multiple of 256. Qwen2.5-0.5B's
-  hidden size is 896 (not a multiple of 256), so most tensors fall back to
-  q5_0. The file is 463 MiB rather than the ~350 MiB you'd expect from "4-bit".
-* **Prompt cache in host RAM defaults to 8 GiB.** Recent llama-server versions
-  keep idle slots' KV in a RAM cache (`--cache-ram`, default 8192 MiB). In a pod
-  with a memory limit that's an OOM-kill waiting to happen, so the image
-  caps it at 512 MiB.
-* **Unified KV is on by default only when `--parallel` is auto.** See above.
-  We pin it off.
-* **First local start was slow (about 10 s with Metal, 16 s CPU-only), later
-  starts take 0.7 s.** Loading uses mmap, so startup time is mostly reading
-  463 MB from disk into the page cache, plus Metal shader compilation on the
-  first Metal run. Once the file is cached, it's under a second.
-* **The default port in this build is 9931, not 8080**, so we always set
-  `LLAMA_ARG_PORT=8080` explicitly.
+- **"Q4_K_M" is mostly not Q4_K for this model.** The loader shows `q5_0: 133, q8_0: 13, q4_K: 12, q6_K: 12` tensors. The average is 6.16 bits for each weight. K-quants need tensor rows with a length that is a multiple of 256. The hidden size of Qwen2.5-0.5B is 896, which is not a multiple of 256. Thus most tensors use q5_0. The file is 463 MiB, not the approximately 350 MiB that "4-bit" suggests.
+- **The prompt cache in host RAM has a default size of 8 GiB.** New llama-server versions keep the KV of idle slots in a RAM cache (`--cache-ram`, default 8192 MiB). In a pod with a memory limit, this can cause an OOM kill. Thus the image sets the maximum to 512 MiB.
+- **llama.cpp enables unified KV by default only when `--parallel` is auto.** Refer to the KV cache section. We disable it.
+- **The first local start was slow.** It took approximately 10 s with Metal and 16 s with CPU only. The subsequent starts took 0.7 s. The server loads the model with mmap. Thus most of the startup time is the read of 463 MB from the disk into the page cache. The first Metal start also compiles the Metal shaders. When the file is in the page cache, the start takes less than 1 s.
+- **The default port in this build is 9931, not 8080.** Thus we always set `LLAMA_ARG_PORT=8080`.
