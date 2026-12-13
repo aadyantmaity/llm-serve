@@ -1,0 +1,5 @@
+# Used by BuildKit for docker/scaler/Dockerfile: send only the scaler module
+# as build context, not the whole repo (models, llama.cpp checkout, ...).
+*
+!scaler/
+scaler/**/*_test.go
