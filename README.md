@@ -8,7 +8,7 @@ The platform has three components:
 - **Model servers (C++):** Each model server is a llama.cpp `llama-server` process. It runs Qwen2.5-0.5B-Instruct (GGUF Q4_K_M) on CPU with 4 slots and continuous batching.
 - **Scaler (Go):** The scaler changes the number of model servers with the queue depth of the router. It can decrease the number to zero and increase it from zero.
 
-> **Cost warning.** The GKE cluster costs money. The idle cluster costs approximately 0.08 USD each hour (2 USD each day). Each active model node adds approximately 0.14 USD each hour.
+> **Cost warning.** The GKE cluster costs money. The idle cluster costs approximately 0.07 USD each hour. With 3 active model nodes, it costs approximately 0.27 USD each hour.
 >
 > **Run `make down` at the end of every session.**
 
@@ -144,23 +144,49 @@ make kind-down
 
 ### GKE (costs money)
 
-> **Cost warning.** The idle cluster costs approximately 0.08 USD each hour (2 USD each day). Each active model node adds approximately 0.14 USD each hour. For the details, refer to [docs/design/deploy.md](docs/design/deploy.md).
+> **Cost warning.** The prices are approximate. Verify them before `make up`.
+>
+> - The idle cluster costs approximately 0.07 USD each hour (1.70 USD each day).
+> - With 3 model nodes (the maximum), it costs approximately 0.27 USD each hour.
+> - Each node also costs approximately 0.01 USD each hour for its disk and its IP address.
+> - The account is a free trial: 300 USD of credits that expire on 2027-03-14. A budget alert at 50 USD each month shows the spend.
+>
+> For the details, refer to [docs/design/deploy.md](docs/design/deploy.md).
 >
 > **Run `make down` at the end of every session.**
 
-1. Log in with `gcloud auth login` and select the project.
-2. Create the registry and push the images. Cloud Build builds the amd64 images.
-3. Create the cluster. The command shows the cost and asks for confirmation.
-4. Deploy.
-5. Delete the cluster.
+The free trial allows a maximum of 8 vCPUs at the same time. The cluster uses 1 system node (2 vCPUs) and a maximum of 3 model nodes (2 vCPUs each). `make up` refuses a configuration with more than 8 vCPUs. A free-trial account cannot use GPUs.
+
+**First-time setup.** Do these steps one time:
+
+1. Log in to your Google account.
+2. Select the project.
+3. Enable the APIs for GKE, Artifact Registry and Cloud Build.
+4. Create the Artifact Registry repository.
 
 ```sh
-make registry push
-make up                         # SPOT=1 for a cheaper llama node pool
+gcloud auth login <your-account>
+gcloud config set project llm-serving-517618
+gcloud services enable container.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com
+make registry                   # also enables the APIs; it is safe to run again
+```
+
+**Each session:**
+
+1. Push the images. Cloud Build builds the amd64 images.
+2. Create the cluster. The command shows the cost and asks for confirmation.
+3. Deploy.
+4. Delete the cluster.
+
+```sh
+make push
+make up                         # SPOT=1 for Spot VMs (not verified on a free trial)
 make deploy
 kubectl -n llm-serve port-forward svc/router 8000:8000
 make down
 ```
+
+`make push` is necessary only when the code changes. `make deploy` uses the images of the current git commit (`TAG`).
 
 ## Results
 
