@@ -53,3 +53,12 @@ func (c *backendCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(c.healthy, prometheus.GaugeValue, healthy, s.Addr)
 	}
 }
+
+// RegisterWaitingForBackend exports the number of requests held because no
+// backend is healthy (cold start).
+func (m *Metrics) RegisterWaitingForBackend(f func() float64) {
+	m.Registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "router_waiting_for_backend",
+		Help: "Requests held because no backend is healthy (cold start / scale from zero).",
+	}, f))
+}

@@ -123,9 +123,13 @@ func TestClientCancelReachesBackend(t *testing.T) {
 	}
 }
 
+// TestBackendDownIsEjected: the only backend dies. The connection error
+// ejects it, the retry finds no healthy backend and holds the request as a
+// cold start, and after the (short) cold-start timeout the client gets 503.
 func TestBackendDownIsEjected(t *testing.T) {
 	be := newBackend(t, func(w http.ResponseWriter, r *http.Request) {})
 	s := newTestServer(t, be.URL)
+	s.opts.ColdStartTimeout = 50 * time.Millisecond
 	router := httptest.NewServer(s.Handler())
 	defer router.Close()
 
@@ -138,8 +142,8 @@ func TestBackendDownIsEjected(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502", resp.StatusCode)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", resp.StatusCode)
 	}
 	if s.pool.IsHealthy(b) {
 		t.Error("backend should be ejected after a connection error")

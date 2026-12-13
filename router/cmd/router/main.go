@@ -61,12 +61,13 @@ func run() error {
 		return err
 	}
 	mux := proxy.NewServer(proxy.Options{
-		Pool:           pool,
-		Policy:         pol,
-		Metrics:        metrics.New(),
-		PrefixKeyBytes: cfg.PrefixHashKeyBytes,
-		RetryAfter:     cfg.RetryAfter,
-		MaxRetries:     cfg.MaxRetries,
+		Pool:             pool,
+		Policy:           pol,
+		Metrics:          metrics.New(),
+		PrefixKeyBytes:   cfg.PrefixHashKeyBytes,
+		RetryAfter:       cfg.RetryAfter,
+		MaxRetries:       cfg.MaxRetries,
+		ColdStartTimeout: cfg.ColdStartTimeout,
 	}).Handler()
 
 	srv := &http.Server{

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/aadyantmaity/llm-serve/router/internal/backend"
@@ -37,6 +38,9 @@ type Options struct {
 	RetryAfter time.Duration
 	// MaxRetries is the number of extra attempts on other backends.
 	MaxRetries int
+	// ColdStartTimeout is how long a request waits when no backend is
+	// healthy before it gets a 503.
+	ColdStartTimeout time.Duration
 }
 
 // Server is the router's HTTP handler.
@@ -46,6 +50,9 @@ type Server struct {
 	policy    policy.Policy
 	metrics   *metrics.Metrics
 	transport http.RoundTripper
+
+	// waiting counts requests held because no backend is healthy.
+	waiting atomic.Int64
 }
 
 // NewServer returns a Server.
@@ -58,6 +65,7 @@ func NewServer(opts Options) *Server {
 		transport: NewTransport(),
 	}
 	s.metrics.RegisterBackendStats(s.backendStats)
+	s.metrics.RegisterWaitingForBackend(func() float64 { return float64(s.waiting.Load()) })
 	return s
 }
 
@@ -107,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/completions", s.handleCompletion)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleCompletion)
 	mux.Handle("GET /metrics", s.metrics.Handler())
+	mux.HandleFunc("GET /internal/load", s.handleLoad)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		// Liveness of the router process only. It must not depend on
 		// backends: with zero model servers (scale to zero) the router has
@@ -193,7 +202,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 	lastBackend := "none"
 
 	for attempt := 0; attempt <= s.opts.MaxRetries; attempt++ {
-		candidates := exclude(s.pool.Healthy(), tried)
+		healthy := s.pool.Healthy()
+		if len(healthy) == 0 {
+			// Cold start: no backend at all (scaled to zero, or all
+			// still loading the model). Hold the request instead of
+			// failing it; the scaler sees waiting_for_backend > 0 and
+			// starts a replica.
+			if err := s.holdForBackend(ctx); err != nil {
+				if ctx.Err() != nil {
+					return outcome{status: 499, backend: lastBackend}
+				}
+				s.metrics.Rejected.WithLabelValues("cold_start_timeout").Inc()
+				writeError(w, http.StatusServiceUnavailable, "no backend became ready in time")
+				return outcome{status: http.StatusServiceUnavailable, backend: lastBackend}
+			}
+			healthy = s.pool.Healthy()
+		}
+		candidates := exclude(healthy, tried)
 		if len(candidates) == 0 {
 			if len(tried) == 0 {
 				writeError(w, http.StatusServiceUnavailable, "no healthy backends")
@@ -246,6 +271,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 	}
 	writeError(w, http.StatusBadGateway, "backends failed")
 	return outcome{status: http.StatusBadGateway, backend: lastBackend}
+}
+
+// holdForBackend waits until some backend is healthy, for at most
+// ColdStartTimeout. While it waits the request counts as
+// waiting_for_backend in /internal/load.
+func (s *Server) holdForBackend(ctx context.Context) error {
+	s.waiting.Add(1)
+	defer s.waiting.Add(-1)
+	ctx, cancel := context.WithTimeout(ctx, s.opts.ColdStartTimeout)
+	defer cancel()
+	return s.pool.WaitForHealthy(ctx)
 }
 
 // exclude returns the backends in bs that are not in skip.

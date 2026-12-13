@@ -24,12 +24,13 @@ func newTestServer(t *testing.T, addrs ...string) *Server {
 	defer cancel()
 	pool.WaitForHealthy(ctx)
 	return NewServer(Options{
-		Pool:           pool,
-		Policy:         &policy.RoundRobin{},
-		Metrics:        metrics.New(),
-		PrefixKeyBytes: 512,
-		RetryAfter:     time.Second,
-		MaxRetries:     2,
+		Pool:             pool,
+		Policy:           &policy.RoundRobin{},
+		Metrics:          metrics.New(),
+		PrefixKeyBytes:   512,
+		RetryAfter:       time.Second,
+		MaxRetries:       2,
+		ColdStartTimeout: 2 * time.Second,
 	})
 }
 
