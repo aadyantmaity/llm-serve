@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,23 @@ type Options struct {
 	// ColdStartTimeout is how long a request waits when no backend is
 	// healthy before it gets a 503.
 	ColdStartTimeout time.Duration
+	// Timeouts limit how long the router waits for a backend.
+	Timeouts Timeouts
+}
+
+// Timeouts limit how long one attempt may wait for a backend. A zero value
+// turns that timeout off (Connect: the default of 2s is used).
+type Timeouts struct {
+	// Connect limits the TCP connect. A pod that is gone often makes the
+	// connect hang rather than fail.
+	Connect time.Duration
+	// FirstByte limits the time to the response headers of a streamed
+	// request.
+	FirstByte time.Duration
+	// Request limits a whole non-streamed attempt.
+	Request time.Duration
+	// StreamIdle limits the time between two reads of a stream.
+	StreamIdle time.Duration
 }
 
 // Server is the router's HTTP handler.
@@ -62,7 +80,7 @@ func NewServer(opts Options) *Server {
 		pool:      opts.Pool,
 		policy:    opts.Policy,
 		metrics:   opts.Metrics,
-		transport: NewTransport(),
+		transport: NewTransport(opts.Timeouts.Connect),
 	}
 	s.metrics.RegisterBackendStats(s.backendStats)
 	s.metrics.RegisterWaitingForBackend(func() float64 { return float64(s.waiting.Load()) })
@@ -83,13 +101,17 @@ func (s *Server) backendStats() []metrics.BackendStat {
 }
 
 // NewTransport returns the HTTP transport used for backend requests.
-func NewTransport() *http.Transport {
+// connectTimeout limits the TCP connect (0 means 2s).
+func NewTransport(connectTimeout time.Duration) *http.Transport {
+	if connectTimeout <= 0 {
+		connectTimeout = 2 * time.Second
+	}
 	return &http.Transport{
 		DialContext: (&net.Dialer{
 			// A pod that is gone often makes the TCP connect hang rather
 			// than fail. A short connect timeout turns that into a fast,
 			// retryable error.
-			Timeout:   2 * time.Second,
+			Timeout:   connectTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		// The default of 2 idle connections per host would make the
@@ -103,9 +125,10 @@ func NewTransport() *http.Transport {
 		// transport asked for gzip itself, it would decompress the body,
 		// and a decompressor buffers, which would delay streamed tokens.
 		DisableCompression: true,
-		// No ResponseHeaderTimeout: for a non-streamed completion the
-		// headers arrive only when generation is finished, which can take
-		// minutes. The client's context bounds the request instead.
+		// No ResponseHeaderTimeout here: it would apply to every request,
+		// but a non-streamed completion gets its headers only when the
+		// generation is finished. forward sets a timeout per attempt that
+		// depends on the request type instead.
 	}
 }
 
@@ -240,7 +263,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 		if err != nil {
 			return outcome{status: 499, backend: "none"} // client went away while queued
 		}
-		res := s.forward(w, r, body, b)
+		res := s.forward(w, r, body, b, info.Stream)
 		b.Release()
 
 		if res.committed {
@@ -257,8 +280,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte, info
 
 		slog.Warn("backend attempt failed", "backend", b.Addr, "err", res.err)
 		errors.As(res.err, &last)
-		if last.reason == "connect" {
+		if last.reason == "connect" || strings.HasPrefix(last.reason, "timeout_") {
 			// Passive ejection: stop routing to it until a probe passes.
+			// A backend that times out before the first byte is treated
+			// like one that refuses connections: it may hang for all
+			// requests, and the health probe needs 2 failures to notice.
 			s.pool.MarkFailed(b)
 		}
 		tried = append(tried, b)

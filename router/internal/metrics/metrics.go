@@ -55,6 +55,9 @@ type Metrics struct {
 	InFlight prometheus.Gauge
 	// Retries counts attempts on another backend, by failure reason.
 	Retries *prometheus.CounterVec
+	// Timeouts counts backend timeouts by kind: connect, first_byte,
+	// request or stream_idle.
+	Timeouts *prometheus.CounterVec
 	// Rejected counts requests the router refused itself: reason is
 	// "queue_full" (429) or "cold_start_timeout" (503).
 	Rejected *prometheus.CounterVec
@@ -91,13 +94,17 @@ func New() *Metrics {
 			Name: "router_retries_total",
 			Help: "Requests retried on another backend before any response byte was sent, by reason.",
 		}, []string{"reason"}),
+		Timeouts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "router_backend_timeouts_total",
+			Help: "Backend attempts stopped by a router timeout, by kind: connect, first_byte, request, stream_idle.",
+		}, []string{"kind"}),
 		Rejected: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "router_rejected_total",
 			Help: "Requests refused by the router: queue_full (429) or cold_start_timeout (503).",
 		}, []string{"reason"}),
 	}
 	m.Registry.MustRegister(
-		m.Requests, m.Duration, m.TTFB, m.QueueWait, m.InFlight, m.Retries, m.Rejected,
+		m.Requests, m.Duration, m.TTFB, m.QueueWait, m.InFlight, m.Retries, m.Timeouts, m.Rejected,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

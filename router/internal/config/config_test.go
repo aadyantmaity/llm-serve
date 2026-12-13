@@ -23,6 +23,10 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Policy != PolicyLeastOutstanding {
 		t.Errorf("Policy = %q", c.Policy)
 	}
+	if c.ConnectTimeout != 2*time.Second || c.FirstByteTimeout != 30*time.Second ||
+		c.RequestTimeout != 300*time.Second || c.StreamIdleTimeout != 30*time.Second {
+		t.Errorf("timeouts = %v %v %v %v", c.ConnectTimeout, c.FirstByteTimeout, c.RequestTimeout, c.StreamIdleTimeout)
+	}
 }
 
 func TestFlagsOverrideEnv(t *testing.T) {
@@ -52,6 +56,8 @@ func TestLoadErrors(t *testing.T) {
 		{"bad policy", map[string]string{"BACKENDS": "http://a:1", "ROUTING_POLICY": "random"}},
 		{"bad duration", map[string]string{"BACKENDS": "http://a:1", "COLD_START_TIMEOUT": "soon"}},
 		{"bad int", map[string]string{"BACKENDS": "http://a:1", "MAX_QUEUE_PER_BACKEND": "x"}},
+		{"negative timeout", map[string]string{"BACKENDS": "http://a:1", "BACKEND_STREAM_IDLE_TIMEOUT": "-1s"}},
+		{"zero connect timeout", map[string]string{"BACKENDS": "http://a:1", "BACKEND_CONNECT_TIMEOUT": "0"}},
 		{"zero inflight", map[string]string{"BACKENDS": "http://a:1", "MAX_INFLIGHT_PER_BACKEND": "0"}},
 	}
 	for _, tt := range tests {

@@ -25,6 +25,8 @@ func main() {
 	flag.IntVar(&cfg.FailStatus, "fail-status", 503, "HTTP status of injected failures")
 	flag.DurationVar(&cfg.StartupDelay, "startup-delay", 0, "time /health answers 503, as while a model loads")
 	flag.IntVar(&cfg.Parallel, "parallel", 4, "concurrent generations, like llama-server --parallel; 0 = unlimited")
+	flag.BoolVar(&cfg.Hang, "hang", false, "accept completion requests but never answer (a stuck backend)")
+	flag.IntVar(&cfg.StallAfter, "stall-after", 0, "streams stop sending after this many tokens; 0 = never")
 	flag.Parse()
 
 	slog.Info("fake llama-server listening", "addr", *addr, "config", cfg)

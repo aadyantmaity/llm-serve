@@ -52,6 +52,13 @@ type Config struct {
 	HealthInterval time.Duration
 	HealthTimeout  time.Duration
 
+	// Backend timeouts, per attempt. 0 turns FirstByte, Request and
+	// StreamIdle off.
+	ConnectTimeout    time.Duration // TCP connect
+	FirstByteTimeout  time.Duration // streams: time to response headers
+	RequestTimeout    time.Duration // non-streamed: whole attempt
+	StreamIdleTimeout time.Duration // streams: longest gap between reads
+
 	// MaxRetries is the number of extra attempts on a different backend
 	// when a backend fails before any response byte reached the client.
 	MaxRetries int
@@ -110,6 +117,10 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&c.ColdStartTimeout, "cold-start-timeout", envDur("COLD_START_TIMEOUT", 180*time.Second), "hold time when no backend is healthy (env COLD_START_TIMEOUT)")
 	fs.DurationVar(&c.HealthInterval, "health-interval", envDur("HEALTH_CHECK_INTERVAL", time.Second), "backend /health poll interval (env HEALTH_CHECK_INTERVAL)")
 	fs.DurationVar(&c.HealthTimeout, "health-timeout", envDur("HEALTH_CHECK_TIMEOUT", time.Second), "backend /health timeout (env HEALTH_CHECK_TIMEOUT)")
+	fs.DurationVar(&c.ConnectTimeout, "connect-timeout", envDur("BACKEND_CONNECT_TIMEOUT", 2*time.Second), "TCP connect timeout to a backend (env BACKEND_CONNECT_TIMEOUT)")
+	fs.DurationVar(&c.FirstByteTimeout, "first-byte-timeout", envDur("BACKEND_FIRST_BYTE_TIMEOUT", 30*time.Second), "streams: time to backend response headers; 0 = off (env BACKEND_FIRST_BYTE_TIMEOUT)")
+	fs.DurationVar(&c.RequestTimeout, "request-timeout", envDur("BACKEND_REQUEST_TIMEOUT", 300*time.Second), "non-streamed requests: whole backend attempt; 0 = off (env BACKEND_REQUEST_TIMEOUT)")
+	fs.DurationVar(&c.StreamIdleTimeout, "stream-idle-timeout", envDur("BACKEND_STREAM_IDLE_TIMEOUT", 30*time.Second), "streams: longest time without bytes from the backend; 0 = off (env BACKEND_STREAM_IDLE_TIMEOUT)")
 	fs.IntVar(&c.MaxRetries, "max-retries", envInt("MAX_RETRIES", 2), "retries on another backend before the first response byte (env MAX_RETRIES)")
 	fs.IntVar(&c.PrefixHashKeyBytes, "prefix-bytes", envInt("PREFIX_HASH_KEY_BYTES", 512), "prompt prefix length used as the prefix-hash key (env PREFIX_HASH_KEY_BYTES)")
 	fs.Float64Var(&c.PrefixHashLoadFactor, "load-factor", envFloat("PREFIX_HASH_LOAD_FACTOR", 1.25), "bounded-load factor c for prefix-hash (env PREFIX_HASH_LOAD_FACTOR)")
@@ -160,12 +171,22 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("PREFIX_HASH_KEY_BYTES must be >= 1"))
 	}
 	for name, d := range map[string]time.Duration{
-		"DNS_REFRESH_INTERVAL":  c.DNSInterval,
-		"HEALTH_CHECK_INTERVAL": c.HealthInterval,
-		"HEALTH_CHECK_TIMEOUT":  c.HealthTimeout,
+		"DNS_REFRESH_INTERVAL":    c.DNSInterval,
+		"HEALTH_CHECK_INTERVAL":   c.HealthInterval,
+		"HEALTH_CHECK_TIMEOUT":    c.HealthTimeout,
+		"BACKEND_CONNECT_TIMEOUT": c.ConnectTimeout,
 	} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be > 0", name))
+		}
+	}
+	for name, d := range map[string]time.Duration{
+		"BACKEND_FIRST_BYTE_TIMEOUT":  c.FirstByteTimeout,
+		"BACKEND_REQUEST_TIMEOUT":     c.RequestTimeout,
+		"BACKEND_STREAM_IDLE_TIMEOUT": c.StreamIdleTimeout,
+	} {
+		if d < 0 {
+			errs = append(errs, fmt.Errorf("%s must be >= 0 (0 = off)", name))
 		}
 	}
 	return errors.Join(errs...)

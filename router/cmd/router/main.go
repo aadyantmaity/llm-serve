@@ -74,6 +74,12 @@ func run() error {
 		RetryAfter:       cfg.RetryAfter,
 		MaxRetries:       cfg.MaxRetries,
 		ColdStartTimeout: cfg.ColdStartTimeout,
+		Timeouts: proxy.Timeouts{
+			Connect:    cfg.ConnectTimeout,
+			FirstByte:  cfg.FirstByteTimeout,
+			Request:    cfg.RequestTimeout,
+			StreamIdle: cfg.StreamIdleTimeout,
+		},
 	}).Handler()
 
 	srv := &http.Server{

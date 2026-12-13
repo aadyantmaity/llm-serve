@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -39,19 +40,66 @@ type forwardResult struct {
 	err error
 }
 
+// Timeout kinds, used in errors and as the "kind" metric label.
+const (
+	timeoutConnect    = "connect"     // TCP connect to the backend
+	timeoutFirstByte  = "first_byte"  // stream: no response headers in time
+	timeoutRequest    = "request"     // non-stream: no complete answer in time
+	timeoutStreamIdle = "stream_idle" // stream: no bytes for too long
+)
+
+// timeoutError is the cancel cause of an attempt that a backend timeout
+// stopped. It lets forward tell "the backend was too slow" apart from
+// "the client went away", which both cancel the same context.
+type timeoutError struct{ kind string }
+
+func (e *timeoutError) Error() string { return "backend " + e.kind + " timeout" }
+
+// timeoutCause returns the timeout that cancelled ctx, or nil.
+func timeoutCause(ctx context.Context) *timeoutError {
+	var te *timeoutError
+	if errors.As(context.Cause(ctx), &te) {
+		return te
+	}
+	return nil
+}
+
 // forward sends one request to backend b and, if the backend answers,
 // copies the response to w chunk by chunk.
 //
-// The request context is the client's context. When the client
-// disconnects, net/http cancels it, the transport closes the backend
-// connection, and llama-server notices the closed socket and stops
-// generating tokens. That is how cancellation reaches the model.
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b *backend.Backend) forwardResult {
+// The attempt context is the client's context plus the backend timeouts.
+// When the client disconnects, net/http cancels it, the transport closes
+// the backend connection, and llama-server notices the closed socket and
+// stops generating tokens. That is how cancellation reaches the model. A
+// backend timeout cancels the same way, with a timeoutError as the cause.
+//
+// Timeouts (each is off when 0):
+//   - Streams: llama-server sends the response headers before it processes
+//     the prompt, so FirstByte (time to headers) can be short. After the
+//     headers, StreamIdle limits the gap between two reads, which covers
+//     prompt processing (time to the first token) and every later token.
+//   - Non-streamed requests: llama-server sends the headers only after the
+//     whole generation, so a short header timeout is impossible. Request
+//     limits the whole attempt instead.
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b *backend.Backend, stream bool) forwardResult {
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+
+	headerKind, headerTimeout := timeoutFirstByte, s.opts.Timeouts.FirstByte
+	if !stream {
+		headerKind, headerTimeout = timeoutRequest, s.opts.Timeouts.Request
+	}
+	var headerTimer *time.Timer
+	if headerTimeout > 0 {
+		headerTimer = time.AfterFunc(headerTimeout, func() { cancel(&timeoutError{headerKind}) })
+		defer headerTimer.Stop()
+	}
+
 	target := *b.URL
 	target.Path = strings.TrimSuffix(target.Path, "/") + r.URL.Path
 	target.RawQuery = r.URL.RawQuery
 
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
 	if err != nil {
 		return forwardResult{err: &errUpstream{reason: "request", err: err}}
 	}
@@ -65,9 +113,20 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b 
 	// redirects or add cookies on the client's behalf.
 	resp, err := s.transport.RoundTrip(out)
 	if err != nil {
+		if te := timeoutCause(ctx); te != nil {
+			s.metrics.Timeouts.WithLabelValues(te.kind).Inc()
+			return forwardResult{err: &errUpstream{reason: "timeout_" + te.kind, err: te}}
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() && r.Context().Err() == nil {
+			s.metrics.Timeouts.WithLabelValues(timeoutConnect).Inc()
+		}
 		return forwardResult{err: &errUpstream{reason: "connect", err: err}}
 	}
 	defer resp.Body.Close()
+	if stream && headerTimer != nil {
+		headerTimer.Stop() // headers arrived; StreamIdle takes over
+	}
 
 	// 502 and 503 mean "this backend cannot serve you right now" (for
 	// llama-server, 503 means the model is still loading). Nothing has been
@@ -100,10 +159,18 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b 
 	// keeps the router from adding latency per token. io.Copy would not
 	// flush, and the client would see tokens only when net/http's 4 KiB
 	// buffer filled.
+	var idleTimer *time.Timer
+	if stream && s.opts.Timeouts.StreamIdle > 0 {
+		idleTimer = time.AfterFunc(s.opts.Timeouts.StreamIdle, func() { cancel(&timeoutError{timeoutStreamIdle}) })
+		defer idleTimer.Stop()
+	}
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if idleTimer != nil {
+				idleTimer.Reset(s.opts.Timeouts.StreamIdle)
+			}
 			if res.firstByte.IsZero() {
 				res.firstByte = time.Now()
 			}
@@ -120,6 +187,13 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, body []byte, b 
 			return res
 		}
 		if readErr != nil {
+			if te := timeoutCause(ctx); te != nil {
+				// A timeout after the response started is handled like a
+				// backend that died mid-stream: the caller aborts the
+				// client connection.
+				s.metrics.Timeouts.WithLabelValues(te.kind).Inc()
+				readErr = te
+			}
 			res.err = fmt.Errorf("read from backend: %w", readErr)
 			return res
 		}

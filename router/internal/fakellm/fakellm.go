@@ -37,6 +37,13 @@ type Config struct {
 	// Parallel limits concurrent generations like llama-server --parallel;
 	// extra requests wait. 0 means no limit.
 	Parallel int
+	// Hang makes completion requests never answer: the server reads the
+	// request and then waits until the client leaves. /health still says
+	// 200 unless SetHealthy(false). This is a backend that is stuck.
+	Hang bool
+	// StallAfter, if > 0, makes a stream stop after this many tokens and
+	// keep the connection open without sending more.
+	StallAfter int
 }
 
 // Server is the fake llama-server. It is an http.Handler.
@@ -105,6 +112,11 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request, chat b
 		http.Error(w, `{"error":{"code":400,"message":"invalid JSON"}}`, http.StatusBadRequest)
 		return
 	}
+	if s.cfg.Hang {
+		<-r.Context().Done()
+		s.Cancelled.Add(1)
+		return
+	}
 	if s.cfg.FailRate > 0 && rand.Float64() < s.cfg.FailRate {
 		s.Failed.Add(1)
 		http.Error(w, `{"error":{"code":500,"message":"injected failure"}}`, s.cfg.FailStatus)
@@ -158,6 +170,11 @@ func (s *Server) handleCompletion(w http.ResponseWriter, r *http.Request, chat b
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher := w.(http.Flusher)
 	for i := 0; i < n; i++ {
+		if s.cfg.StallAfter > 0 && i == s.cfg.StallAfter {
+			<-ctx.Done() // stuck mid-stream
+			s.Cancelled.Add(1)
+			return
+		}
 		if i > 0 && !sleep(ctx, perToken) {
 			s.Cancelled.Add(1)
 			return

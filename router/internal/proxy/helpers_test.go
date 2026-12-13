@@ -18,7 +18,16 @@ var testHealth = backend.HealthConfig{Interval: 10 * time.Millisecond, Timeout: 
 // backend has passed a health probe (unless none can).
 func newTestServer(t *testing.T, addrs ...string) *Server {
 	t.Helper()
-	pool := backend.NewPool(t.Context(), testHealth, backend.Limits{MaxInflight: 4, MaxQueue: 4})
+	return newTestServerHealth(t, testHealth, addrs...)
+}
+
+// slowHealth probes each backend once when it is added and then not again
+// during a test, so only passive ejection changes health.
+var slowHealth = backend.HealthConfig{Interval: time.Hour, Timeout: 100 * time.Millisecond}
+
+func newTestServerHealth(t *testing.T, hc backend.HealthConfig, addrs ...string) *Server {
+	t.Helper()
+	pool := backend.NewPool(t.Context(), hc, backend.Limits{MaxInflight: 4, MaxQueue: 4})
 	pool.Update(addrs)
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
