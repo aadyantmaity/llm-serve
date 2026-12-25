@@ -34,7 +34,7 @@ flowchart LR
     scaler["Scaler (Go)"]
     api[["Kubernetes API server"]]
 
-    subgraph llama["llama node pool, 0 to 4 nodes"]
+    subgraph llama["llama node pool, 0 to 3 nodes"]
         ls1["llama-server pod 1"]
         ls2["llama-server pod 2"]
         lsn["llama-server pod N"]
