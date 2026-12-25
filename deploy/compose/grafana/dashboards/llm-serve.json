@@ -182,7 +182,7 @@
         },
         {
           "refId": "B",
-          "expr": "router_waiting_for_backend",
+          "expr": "sum(router_waiting_for_backend)",
           "legendFormat": "waiting for a backend (cold start)",
           "datasource": {
             "type": "prometheus",
@@ -229,7 +229,7 @@
         },
         {
           "refId": "B",
-          "expr": "router_requests_in_progress",
+          "expr": "sum(router_requests_in_progress)",
           "legendFormat": "inside the router",
           "datasource": {
             "type": "prometheus",
@@ -267,7 +267,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(router_backend_healthy)",
+          "expr": "sum(max by (backend) (router_backend_healthy))",
           "legendFormat": "healthy backends (router view)",
           "datasource": {
             "type": "prometheus",

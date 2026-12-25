@@ -1,4 +1,5 @@
-// Package load reads the router's GET /internal/load endpoint.
+// Package load reads the router's GET /internal/load endpoint: from one URL
+// (Poller), or from every router replica, summed (MultiPoller).
 package load
 
 import (
@@ -17,7 +18,18 @@ type Report struct {
 	WaitingForBackend int `json:"waiting_for_backend"`
 	HealthyBackends   int `json:"healthy_backends"`
 	TotalBackends     int `json:"total_backends"`
+
+	// The fields below are not in the router's JSON. The pollers set them.
+	//
+	// Routers is the number of routers that answered. Missing is the number
+	// of known routers that did not answer. Missing > 0 means the counts
+	// are a lower bound of the real demand (see MultiPoller).
+	Routers int `json:"-"`
+	Missing int `json:"-"`
 }
+
+// Partial reports whether some routers did not answer.
+func (r Report) Partial() bool { return r.Missing > 0 }
 
 // Poller fetches load reports from one URL.
 type Poller struct {
@@ -60,5 +72,6 @@ func (p *Poller) Fetch(ctx context.Context) (Report, error) {
 	if r.Queued < 0 || r.Inflight < 0 || r.WaitingForBackend < 0 || r.HealthyBackends < 0 {
 		return Report{}, fmt.Errorf("GET %s: negative count in %+v", p.URL, r)
 	}
+	r.Routers = 1
 	return r, nil
 }

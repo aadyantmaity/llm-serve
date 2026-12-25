@@ -20,14 +20,14 @@ func TestFetch(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Write([]byte(`{"queued":3,"inflight":4,"waiting_for_backend":1,"healthy_backends":2,"total_backends":2}`))
 			},
-			want: Report{Queued: 3, Inflight: 4, WaitingForBackend: 1, HealthyBackends: 2, TotalBackends: 2},
+			want: Report{Queued: 3, Inflight: 4, WaitingForBackend: 1, HealthyBackends: 2, TotalBackends: 2, Routers: 1},
 		},
 		{
 			name: "unknown fields are ignored (router can add fields)",
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Write([]byte(`{"queued":1,"new_field":"x"}`))
 			},
-			want: Report{Queued: 1},
+			want: Report{Queued: 1, Routers: 1},
 		},
 		{
 			name: "non-200 is an error",

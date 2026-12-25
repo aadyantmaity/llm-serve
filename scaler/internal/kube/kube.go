@@ -1,4 +1,6 @@
-// Package kube reads and sets the replica count of one Deployment.
+// Package kube talks to the Kubernetes API: it reads and sets the replica
+// count of one Deployment (Actuator), and it lists the router replicas from
+// their EndpointSlices (RouterLister).
 package kube
 
 import (

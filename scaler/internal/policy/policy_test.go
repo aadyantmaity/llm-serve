@@ -312,6 +312,61 @@ func TestDecide(t *testing.T) {
 			want:   2,
 			reason: ReasonSteady,
 		},
+
+		// Partial data: some routers did not answer (several router replicas).
+		{
+			name:   "partial data scales up: the answers are a lower bound",
+			in:     Input{Now: now, Current: 1, Samples: partial(steady(now, long, 7, 1))},
+			want:   2,
+			reason: ReasonHighLoad,
+		},
+		{
+			name:   "partial data at zero still cold-starts",
+			in:     Input{Now: now, Current: 0, Samples: partial([]Sample{{At: now, WaitingForBackend: 1}})},
+			want:   1,
+			reason: ReasonColdStart,
+		},
+		{
+			name:   "partial data never scales down",
+			in:     Input{Now: now, Current: 3, Samples: partial(steady(now, long, 1, 3))},
+			want:   3,
+			reason: ReasonPartialData,
+		},
+		{
+			name:   "partial data never scales to zero",
+			in:     Input{Now: now, Current: 1, Samples: partial(steady(now, long, 0, 1))},
+			want:   1,
+			reason: ReasonPartialData,
+		},
+		{
+			name: "one partial sample in the cooldown blocks the scale-down",
+			in: Input{Now: now, Current: 3, Samples: concat(
+				steady(now.Add(-62*time.Second), time.Minute, 1, 3),
+				partial(steady(now.Add(-30*time.Second), 0, 1, 3)),
+				steady(now, 28*time.Second, 1, 3),
+			)},
+			want:   3,
+			reason: ReasonSteady,
+		},
+		{
+			name: "one partial sample in the idle window blocks scale to zero",
+			in: Input{Now: now, Current: 1, Samples: concat(
+				steady(now.Add(-2*time.Minute), long, 0, 1),
+				partial(steady(now.Add(-118*time.Second), 0, 0, 1)),
+				steady(now, 116*time.Second, 0, 1),
+			)},
+			want:   1,
+			reason: ReasonSteady,
+		},
+		{
+			name: "a partial sample older than the cooldown does not block it",
+			in: Input{Now: now, Current: 3, Samples: concat(
+				partial(steady(now.Add(-70*time.Second), 0, 1, 3)),
+				steady(now, 68*time.Second, 1, 3),
+			)},
+			want:   2,
+			reason: ReasonLowLoad,
+		},
 	}
 
 	for _, tc := range tests {
@@ -326,6 +381,14 @@ func TestDecide(t *testing.T) {
 			}
 		})
 	}
+}
+
+// partial marks every sample as partial (some routers did not answer).
+func partial(s []Sample) []Sample {
+	for i := range s {
+		s[i].Partial = true
+	}
+	return s
 }
 
 func queuedOnly(s []Sample, n int) []Sample {

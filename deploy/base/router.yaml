@@ -1,8 +1,7 @@
-# Router. Exactly ONE replica, on purpose:
-#   - the router keeps the per-backend queues and in-flight counts in memory;
-#   - the scaler reads demand from one router through the Service. With two
-#     routers, each poll would see only the part of the load on one of them.
-# More routers need a shared load signal (for example a sum in Prometheus).
+# Router. One replica in the base; the GKE overlay sets 2.
+# Each router keeps its own queues and in-flight counts in memory. The
+# scaler reads /internal/load from every router pod (router-headless.yaml)
+# and adds the counts. See "Several router replicas" in DESIGN.md.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

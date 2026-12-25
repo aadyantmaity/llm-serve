@@ -16,6 +16,7 @@ resources:
   - router-rbac.yaml
   - llama-server.yaml
   - router.yaml
+  - router-headless.yaml
   - scaler.yaml
   - prometheus.yaml
 

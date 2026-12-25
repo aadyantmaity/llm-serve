@@ -1,0 +1,13 @@
+# With 2 router replicas, a voluntary disruption (a node drain or a GKE
+# node upgrade) removes at most one router at a time. The other router
+# continues to serve and to hold requests during a cold start.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: router
+  namespace: llm-serve
+  labels: {app: router}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: router}

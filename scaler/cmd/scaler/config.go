@@ -10,16 +10,24 @@ import (
 )
 
 // Config is everything the scaler reads from the environment.
+//
+// The scaler reads the router load in one of two modes:
+//   - one URL (ROUTER_LOAD_URL): one router, or a test. This is the default.
+//   - every router replica (ROUTER_SERVICE): the scaler lists the
+//     EndpointSlices of that Service in NAMESPACE, polls each router and
+//     adds the counts. Use it when the router has more than one replica.
 type Config struct {
-	RouterLoadURL string
-	PollInterval  time.Duration
-	PollTimeout   time.Duration
-	Namespace     string
-	Deployment    string
-	Kubeconfig    string // optional; only used outside a cluster
-	MetricsAddr   string
-	LogLevel      string
-	Policy        policy.Config
+	RouterLoadURL  string
+	RouterService  string // headless Service of the routers; set = multi-router mode
+	RouterPortName string // port of that Service that serves /internal/load
+	PollInterval   time.Duration
+	PollTimeout    time.Duration
+	Namespace      string
+	Deployment     string
+	Kubeconfig     string // optional; only used outside a cluster
+	MetricsAddr    string
+	LogLevel       string
+	Policy         policy.Config
 }
 
 // loadConfig reads the configuration from getenv (os.Getenv in production, a
@@ -28,14 +36,16 @@ type Config struct {
 func loadConfig(getenv func(string) string) (Config, error) {
 	p := parser{getenv: getenv}
 	c := Config{
-		RouterLoadURL: p.str("ROUTER_LOAD_URL", "http://router.llm-serve.svc.cluster.local:8000/internal/load"),
-		PollInterval:  p.duration("POLL_INTERVAL", 2*time.Second),
-		PollTimeout:   p.duration("POLL_TIMEOUT", time.Second),
-		Namespace:     p.str("NAMESPACE", "llm-serve"),
-		Deployment:    p.str("DEPLOYMENT", "llama-server"),
-		Kubeconfig:    p.str("KUBECONFIG", ""),
-		MetricsAddr:   p.str("METRICS_ADDR", ":9090"),
-		LogLevel:      p.str("LOG_LEVEL", "info"),
+		RouterLoadURL:  p.str("ROUTER_LOAD_URL", "http://router.llm-serve.svc.cluster.local:8000/internal/load"),
+		RouterService:  p.str("ROUTER_SERVICE", ""),
+		RouterPortName: p.str("ROUTER_PORT_NAME", "http"),
+		PollInterval:   p.duration("POLL_INTERVAL", 2*time.Second),
+		PollTimeout:    p.duration("POLL_TIMEOUT", time.Second),
+		Namespace:      p.str("NAMESPACE", "llm-serve"),
+		Deployment:     p.str("DEPLOYMENT", "llama-server"),
+		Kubeconfig:     p.str("KUBECONFIG", ""),
+		MetricsAddr:    p.str("METRICS_ADDR", ":9090"),
+		LogLevel:       p.str("LOG_LEVEL", "info"),
 		Policy: policy.Config{
 			// 0 by default: an idle CPU node running a model costs money and
 			// does nothing. The price is a cold start for the first request.
@@ -55,6 +65,10 @@ func loadConfig(getenv func(string) string) (Config, error) {
 	}
 	if p.err != nil {
 		return Config{}, p.err
+	}
+	// Two sources of load would be ambiguous: refuse, do not guess.
+	if c.RouterService != "" && getenv("ROUTER_LOAD_URL") != "" {
+		return Config{}, errors.New("set only one of ROUTER_LOAD_URL and ROUTER_SERVICE")
 	}
 	return c, c.validate()
 }

@@ -45,7 +45,7 @@ flowchart LR
     router --> ls2
     router --> lsn
     router -.->|"watch EndpointSlices (pod list)"| api
-    scaler -->|"GET /internal/load each 2 s"| router
+    scaler -->|"GET /internal/load each 2 s,<br/>each router pod"| router
     scaler -->|"update deployments/scale"| api
     api -->|"create and delete pods"| llama
 ```
@@ -53,7 +53,7 @@ flowchart LR
 1. A client sends a request to the router.
 2. The router selects a model server with the routing policy. If that model server has no free slot, the request waits in a bounded queue. When all queues are full, the client gets 429.
 3. The router forwards the request and streams the answer back to the client, one SSE event at a time.
-4. The scaler reads the queue depth from the router each 2 seconds. It changes the replica count of the `llama-server` Deployment.
+4. The scaler reads the queue depth from each router pod each 2 seconds and adds the counts. It changes the replica count of the `llama-server` Deployment. GKE runs 2 router replicas; kind and compose run 1.
 5. At zero replicas, the router holds the request. The scaler starts a model server, and the router sends the request when the model server is ready.
 
 For the full design, refer to [DESIGN.md](DESIGN.md).
@@ -76,7 +76,8 @@ For the full design, refer to [DESIGN.md](DESIGN.md).
 - Scaling on demand (queued, in-flight and held requests), not on CPU.
 - Scale to zero after 5 minutes without traffic. Scale from zero at the first poll with demand.
 - Hysteresis: fast scale-up, slow scale-down, different thresholds.
-- Fail-safe: a router outage can delay a scale-down, but it cannot cause one.
+- Several router replicas: the scaler finds each router pod in the EndpointSlices of a headless Service and adds their load.
+- Fail-safe: a router outage can delay a scale-down, but it cannot cause one. If only some routers answer, the scaler can scale up, but not down.
 - The scale subresource with a least-privilege Role.
 
 **Model server and deployment**

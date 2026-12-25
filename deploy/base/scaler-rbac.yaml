@@ -13,7 +13,13 @@
 #   - grants "get" on the Deployment itself (read-only), which is useful to
 #     inspect it (e.g. kubectl auth can-i checks, future readiness reads).
 #     The scaler today only calls deployments/scale.
-# No list/watch, no pods, no secrets, no create/delete.
+#   - grants "list" on EndpointSlices: the scaler finds the router pods in
+#     the slices of the router-headless Service. "list" cannot use
+#     resourceNames (the slice names are generated), so the scaler can read
+#     the slices of every Service in llm-serve. They contain only pod IPs
+#     and ports. There is no "get" and no "watch": the scaler lists at
+#     each poll.
+# No watch, no pods, no secrets, no create/delete.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -34,6 +40,9 @@ rules:
     resources: ["deployments"]
     resourceNames: ["llama-server"]
     verbs: ["get"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

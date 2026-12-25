@@ -12,7 +12,8 @@ import (
 	"github.com/aadyantmaity/llm-serve/scaler/internal/policy"
 )
 
-// LoadSource is implemented by *load.Poller.
+// LoadSource is implemented by *load.Poller (one URL) and *load.MultiPoller
+// (every router replica, summed).
 type LoadSource interface {
 	Fetch(ctx context.Context) (load.Report, error)
 }
@@ -87,6 +88,7 @@ func (c *Controller) Tick(ctx context.Context) {
 		// outage can delay a scale-down or scale-to-zero, but it can never
 		// cause one.
 		c.metrics.PollErrors.Inc()
+		c.metrics.RoutersAnswered.Set(0)
 		c.history = nil
 		c.log.Warn("poll router load failed; holding", "err", err)
 	} else {
@@ -134,8 +136,14 @@ func (c *Controller) record(now time.Time, r load.Report) {
 		Inflight:          r.Inflight,
 		WaitingForBackend: r.WaitingForBackend,
 		HealthyBackends:   r.HealthyBackends,
+		Partial:           r.Partial(),
 	}
 	c.metrics.Demand.Set(float64(s.Demand()))
+	c.metrics.RoutersAnswered.Set(float64(r.Routers))
+	c.metrics.RoutersMissing.Set(float64(r.Missing))
+	if r.Partial() {
+		c.metrics.PartialPolls.Inc()
+	}
 	c.history = append(c.history, s)
 
 	// Keep everything inside the longest window, plus the one sample just
@@ -169,6 +177,7 @@ func (c *Controller) logDecision(current int, d policy.Decision) {
 		"inflight", latest.Inflight,
 		"waiting_for_backend", latest.WaitingForBackend,
 		"healthy_backends", latest.HealthyBackends,
+		"partial", latest.Partial,
 		"samples", len(c.history),
 	)
 }
