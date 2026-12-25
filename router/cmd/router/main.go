@@ -45,13 +45,9 @@ func run() error {
 	defer stopBackground()
 
 	// Discovery keeps the pool's backend set current in the background.
-	var disc discovery.Discoverer = discovery.Static{Addrs: cfg.Backends}
-	if cfg.BackendDNS != "" {
-		d, err := discovery.NewDNS(cfg.BackendDNS, cfg.DNSInterval)
-		if err != nil {
-			return fmt.Errorf("BACKEND_DNS: %w", err)
-		}
-		disc = d
+	disc, err := newDiscoverer(cfg)
+	if err != nil {
+		return err
 	}
 	pool := backend.NewPool(bg, backend.HealthConfig{
 		Interval: cfg.HealthInterval,
@@ -94,7 +90,7 @@ func run() error {
 	errc := make(chan error, 1)
 	go func() {
 		slog.Info("router listening", "addr", cfg.ListenAddr, "policy", cfg.Policy,
-			"backends", cfg.Backends, "backend_dns", cfg.BackendDNS,
+			"backends", cfg.Backends, "backend_dns", cfg.BackendDNS, "discovery_mode", cfg.DiscoveryMode,
 			"max_inflight", cfg.MaxInflightPerBackend, "max_queue", cfg.MaxQueuePerBackend)
 		errc <- srv.ListenAndServe()
 	}()
@@ -117,4 +113,42 @@ func run() error {
 		return err
 	}
 	return nil
+}
+
+// newDiscoverer picks the backend source. All sources feed the same
+// pool.Update, so health checks, ejection and queue moves do not depend
+// on the source.
+//
+//   - BACKENDS: a static list (docker compose, tests).
+//   - DISCOVERY_MODE=dns: poll the headless Service in BACKEND_DNS.
+//   - DISCOVERY_MODE=endpointslices: watch the EndpointSlices of
+//     BACKEND_SERVICE. If BACKEND_DNS is also set, DNS is the fallback when
+//     the router is not in a cluster or the watch cannot start.
+func newDiscoverer(cfg config.Config) (discovery.Discoverer, error) {
+	var dns discovery.Discoverer
+	if cfg.BackendDNS != "" {
+		d, err := discovery.NewDNS(cfg.BackendDNS, cfg.DNSInterval)
+		if err != nil {
+			return nil, fmt.Errorf("BACKEND_DNS: %w", err)
+		}
+		dns = d
+	}
+
+	if cfg.DiscoveryMode != config.DiscoveryEndpointSlices {
+		if dns != nil {
+			return dns, nil
+		}
+		return discovery.Static{Addrs: cfg.Backends}, nil
+	}
+
+	es, err := discovery.NewEndpointSlicesInCluster(cfg.Namespace, cfg.BackendService, cfg.BackendPortName)
+	if err != nil {
+		if dns == nil {
+			return nil, fmt.Errorf("DISCOVERY_MODE=endpointslices: %w", err)
+		}
+		slog.Warn("cannot use endpointslices; using DNS discovery", "err", err)
+		return dns, nil
+	}
+	es.Fallback = dns // nil is fine: then the router waits for the watch
+	return es, nil
 }
