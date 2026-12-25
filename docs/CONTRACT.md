@@ -35,13 +35,22 @@ Go module: `github.com/aadyantmaity/llm-serve/router`
   | `inflight` | The number of requests that a model server processes now. |
   | `waiting_for_backend` | The number of requests that wait because no model server is healthy. This occurs during a cold start. |
 
+  Each router reports only its own requests. With more than one router replica, the scaler reads each router and adds the counts.
+
 - If no model server is healthy, the router keeps the request. It waits for a maximum of `COLD_START_TIMEOUT` (default 180 seconds). After this time, it gives 503.
 - Each model server has a queue with a maximum length of `MAX_QUEUE_PER_BACKEND`. When the queue is full, the router gives **429** with a `Retry-After` header.
 
 ## Scaler
 Go module: `github.com/aadyantmaity/llm-serve/scaler`
 
-- The scaler reads `ROUTER_LOAD_URL` each `POLL_INTERVAL` (default 2 seconds). The default URL is `http://router.llm-serve.svc.cluster.local:8000/internal/load`.
+- The scaler reads the router load each `POLL_INTERVAL` (default 2 seconds), in one of two modes:
+
+  | Setting | Example | Use |
+  |---|---|---|
+  | `ROUTER_SERVICE` | `router-headless` | Kubernetes (`deploy/base`). The scaler lists the EndpointSlices of this Service, reads `/internal/load` of each router pod, and adds the counts. |
+  | `ROUTER_LOAD_URL` | `http://router.llm-serve.svc.cluster.local:8000/internal/load` (the default) | One router: docker compose, tests. Used when `ROUTER_SERVICE` is not set. |
+
+- If some routers do not answer, the scaler can scale up on the sum of the others, but it does not scale down.
 - The scaler changes the replicas of the Deployment `llama-server` in the namespace `llm-serve`. It uses the scale subresource through client-go.
 - When `waiting_for_backend` is more than 0 and there are 0 replicas, the scaler sets 1 replica immediately.
 - The scaler gives its Prometheus metrics on port **9090** at `/metrics`.
@@ -51,7 +60,7 @@ Go module: `github.com/aadyantmaity/llm-serve/scaler`
 |---|---|
 | Namespace | `llm-serve` |
 | Deployments | `llama-server`, `router`, `scaler` |
-| Services | `llama-server-headless` (clusterIP: None), `router` |
+| Services | `llama-server-headless` (clusterIP: None), `router`, `router-headless` (clusterIP: None) |
 
 ## Images
 `us-west1-docker.pkg.dev/llm-serving-517618/llm-serve/{router,scaler,llama-server}:<tag>`

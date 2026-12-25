@@ -41,10 +41,12 @@ The Grafana dashboard has six panels: request rate, p50 and p99 latency, TTFT, q
 | Object | File | Notes |
 |---|---|---|
 | Namespace `llm-serve` | `namespace.yaml` | Kustomize puts all objects in this namespace. |
-| ServiceAccount, Role, RoleBinding `scaler` | `scaler-rbac.yaml` | Refer to `scaler.md`. |
+| ServiceAccount, Role, RoleBinding `scaler` | `scaler-rbac.yaml` | Refer to `scaler.md`. The Role can also list EndpointSlices. |
 | Deployment `llama-server` | `llama-server.yaml` | No `replicas` field. Refer to "The replicas field". |
 | Service `llama-server-headless` | `llama-server.yaml` | `clusterIP: None` |
-| Deployment and Service `router` | `router.yaml` | One replica, `BACKEND_DNS` |
+| Deployment and Service `router` | `router.yaml` | One replica in the base, 2 in the GKE overlay. `BACKEND_DNS` |
+| Service `router-headless` | `router-headless.yaml` | `clusterIP: None`. The scaler and Prometheus find each router pod through it. |
+| PodDisruptionBudget `router` | `overlays/gke/router-pdb.yaml` | GKE only. `maxUnavailable: 1` |
 | Deployment and Service `scaler` | `scaler.yaml` | One replica, `Recreate` strategy. The Service is only for Prometheus. |
 | Deployment and Service `prometheus`, ConfigMap `prometheus-config` | `prometheus.yaml`, `prometheus.yml` | DNS service discovery, no RBAC |
 
@@ -54,12 +56,15 @@ The Grafana dashboard has six panels: request rate, p50 and p99 latency, TTFT, q
 - The router reads these records each 2 seconds. Then it balances the requests itself.
 - A normal ClusterIP Service hides the pods behind one IP. The router then cannot count the slots and the queue of each pod.
 
-### Why one router replica
+### Router replicas: 1 in kind and compose, 2 on GKE
 
-- The router keeps the queues and the in-flight counts of each backend in memory.
-- The scaler reads the load from the router through the Service.
-- With two routers, each poll gets the load of only one router. The scaler then sees half of the demand.
-- More routers need a shared load signal, for example a sum in Prometheus.
+- The router keeps the queues and the in-flight counts of each backend in memory. Each router knows only its own requests.
+- Thus the scaler does not read the load through the `router` Service. It lists the EndpointSlices of `router-headless`, reads each router pod and adds the counts (`ROUTER_SERVICE`). Refer to `scaler.md`, "Several router replicas".
+- Prometheus scrapes each router pod through the DNS name of `router-headless`.
+- The GKE overlay sets 2 replicas and a PodDisruptionBudget (`maxUnavailable: 1`). A router that stops then does not stop the service.
+- Both routers run on the one system node. Thus 2 routers do not protect against the loss of that node.
+- A second router requests 0.2 CPU more on the system node. We did not measure the system node with 2 routers.
+- kind and compose keep 1 router. This keeps the laptop setup small.
 
 ### Why the scaler uses the Recreate strategy
 
