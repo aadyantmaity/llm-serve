@@ -7,7 +7,7 @@
 #   .. + POST_S          no load: the scale-down (60 s cooldown for each step,
 #                        and 5 min without demand for 1 -> 0)
 # A sampler writes, each 2 s: spec.replicas, ready replicas, llama nodes and
-# the router /internal/load. The k6 raw samples give the client-side TTFT.
+# the /internal/load of all routers (routers.py). The k6 raw samples give the client-side TTFT.
 # bench/gke/autoscale.py joins them into one row for each 5 s.
 #
 #   RATE=3 DURATION_S=300 POST_S=420 bench/gke/run_autoscale.sh
@@ -29,7 +29,6 @@ if dry; then
 fi
 stop_now 1 && exit 0
 ensure_script_cm
-ensure_pf
 [[ $(k get deploy llama-server -o jsonpath='{.spec.replicas}') == 0 ]] || { log "llama-server must have 0 replicas"; exit 1; }
 [[ $(k get deploy scaler -o jsonpath='{.status.readyReplicas}') == 1 ]] || { log "the scaler must run"; exit 1; }
 
@@ -41,8 +40,7 @@ first=$OUT/first
     spec=$(k get deploy llama-server -o jsonpath='{.spec.replicas}' 2>/dev/null)
     ready=$(k get deploy llama-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
     nodes=$(kubectl --context "$CTX" get nodes -l cloud.google.com/gke-nodepool=llama --no-headers 2>/dev/null | grep -c . || true)
-    ensure_pf >/dev/null 2>&1 || true
-    load=$(curl -fs -m 1 "$ROUTER/internal/load" || echo '{}')
+    load=$(routers_load 2>/dev/null || echo '{}')
     printf '%s\t%s\t%s\t%s\t%s\n' "$t" "${spec:-}" "${ready:-0}" "$nodes" "$load" >>"$samples"
     # Save the first pod, its node and its events: the from-zero cold start.
     if (( saved == 0 && ${ready:-0} >= 1 )); then

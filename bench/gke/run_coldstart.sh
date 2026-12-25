@@ -35,7 +35,7 @@ wait_zero_replicas() {
   wait_router_zero
 }
 wait_router_zero() {
-  until ensure_pf && [[ $(load_field total_backends 2>/dev/null) == 0 ]]; do sleep 1; done
+  until [[ $(load_field total_backends 2>/dev/null) == 0 ]]; do sleep 1; done
 }
 
 # remove_llama_nodes: resize the llama pool to 0 now. The cluster autoscaler

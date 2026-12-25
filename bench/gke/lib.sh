@@ -4,7 +4,10 @@
 #   - k6 runs as a Job in the cluster (deploy/k6/job.yaml), not on this
 #     machine. A port-forward would be the bottleneck of the benchmark.
 #   - The k6 JSON summary (and the raw CSV, when asked) come from the pod log.
-#   - The router and llama-server metrics are read through short
+#   - The router load and metrics come from every router pod, through the
+#     API server proxy (routers.py). GKE runs 2 routers, and a port-forward
+#     to svc/router reaches only one of them.
+#   - Single requests (cold start) and the llama-server metrics use short
 #     port-forwards. These carry only a few small requests.
 # The k6 script and the workloads are the files in bench/, without changes.
 set -euo pipefail
@@ -15,6 +18,7 @@ ROOT=$(dirname "$BENCH")
 RESULTS=${RESULTS:-$ROOT/results/gke}
 PY=${PY:-python3}
 CTX=${KUBE_CONTEXT:-gke_llm-serving-517618_us-west1-a_llm-serve}
+export KUBE_CONTEXT=$CTX # for routers.py
 ROUTER_SVC=http://router.llm-serve.svc.cluster.local:8000
 PF_ROUTER_PORT=${PF_ROUTER_PORT:-28000}
 ROUTER=http://127.0.0.1:$PF_ROUTER_PORT
@@ -61,13 +65,20 @@ ensure_pf() {
 stop_pf() { [[ -n $PF_PID ]] && kill "$PF_PID" 2>/dev/null || true; PF_PID=""; }
 trap stop_pf EXIT
 
-load_field() { curl -fs -m 2 "$ROUTER/internal/load" | "$PY" -c "import sys,json; print(json.load(sys.stdin)['$1'])"; }
+# ---- load and metrics of all routers --------------------------------------------
+# routers_load: one JSON object for all router pods ({} if one does not answer).
+# The counts are summed; healthy_backends and total_backends are the minimum,
+# so N means that every router sees N. Refer to routers.py.
+routers_load() { "$PY" "$GKE_DIR/routers.py" load; }
+load_field() { routers_load | "$PY" -c "import sys,json; print(json.load(sys.stdin)['$1'])"; }
+# scrape_routers OUT: the /metrics text of all routers in one file (empty if one
+# does not answer). promstats sums the series of the routers.
+scrape_routers() { "$PY" "$GKE_DIR/routers.py" metrics >"$1" || : >"$1"; }
 
 # wait_router_healthy N TIMEOUT_S
 wait_router_healthy() {
   local n=$1 deadline=$(( $(date +%s) + ${2:-180} ))
   while (( $(date +%s) < deadline )); do
-    ensure_pf || true
     [[ $(load_field healthy_backends 2>/dev/null) == "$n" && $(load_field total_backends 2>/dev/null) == "$n" ]] && return 0
     sleep 1
   done
@@ -147,5 +158,7 @@ if dry; then
   fresh_llama() { :; }
   wait_router_healthy() { :; }
   scrape() { :; }
+  scrape_routers() { :; }
+  routers_load() { echo "{}"; }
   k6_job() { log "  dry k6 job: $(basename "$1")"; sleep "${DRY_CELL_S:-0}"; }
 fi

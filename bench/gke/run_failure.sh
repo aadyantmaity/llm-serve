@@ -37,9 +37,8 @@ for rep in "${reps[@]}"; do
   dry && { k6_job "$OUT/$id"; continue; }
   fresh_llama $N_SERVERS
   k6_job "$OUT/$id.warmup" WORKLOAD=short RATE="$RATE" DURATION_S=10 MAX_TOKENS="$MAX_TOKENS"
-  ensure_pf
 
-  "$PY" "$BENCH/failure.py" sample "$ROUTER" "$OUT/$id.samples.tsv" &
+  "$PY" "$GKE_DIR/routers.py" sample "$OUT/$id.samples.tsv" &
   sampler=$!
   events="$OUT/$id.events.tsv"
   k6_job "$OUT/$id" WORKLOAD=short STREAM=1 RATE="$RATE" DURATION_S="$DURATION_S" \

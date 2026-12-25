@@ -59,12 +59,10 @@ for rep in ${REP_LIST:-$(seq 1 "$REPS")}; do
         wait_router_healthy $N_SERVERS 300
       fi
       k6_job "$OUT/$id.warmup" WORKLOAD=short RATE=1 DURATION_S="$WARMUP_S" MAX_TOKENS=16
-      ensure_pf
-      scrape "$ROUTER/metrics" "$OUT/$id.before.prom"
+      scrape_routers "$OUT/$id.before.prom"
       k6_job "$OUT/$id" WORKLOAD=sessions STREAM=1 RATE="$rate" THINK_S="$THINK_S" \
         MAX_TOKENS="$MAX_TOKENS" DURATION_S="$DURATION_S" GRACEFUL_S="$GRACEFUL_S" RUN_ID="$id-$(date +%s)"
-      ensure_pf
-      scrape "$ROUTER/metrics" "$OUT/$id.after.prom"
+      scrape_routers "$OUT/$id.after.prom"
       "$PY" "$BENCH/summarize.py" --csv "$CSV" --summary "$OUT/$id.json" \
         --prom-before "$OUT/$id.before.prom" --prom-after "$OUT/$id.after.prom" \
         --set policy="$policy" --set rate_sessions_per_s="$rate" \
