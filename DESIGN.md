@@ -92,14 +92,13 @@ flowchart LR
         lsn["llama-server pod N"]
     end
 
-    dns[["Headless Service DNS<br/>llama-server-headless"]]
     api[["Kubernetes API server"]]
 
     client -->|"POST /v1/chat/completions<br/>SSE response"| router
     router -->|"one request for each slot"| ls1
     router --> ls2
     router --> lsn
-    router -.->|"A records each 2 s"| dns
+    router -.->|"watch EndpointSlices of llama-server-headless"| api
     router -.->|"GET /health each 1 s, each pod"| ls1
     scaler -->|"GET /internal/load each 2 s"| router
     scaler -->|"update deployments/scale"| api
@@ -123,7 +122,7 @@ The interfaces between the components are in [docs/CONTRACT.md](docs/CONTRACT.md
 | Public API | Client | Router `:8000` | `POST /v1/completions`, `POST /v1/chat/completions`, OpenAI shape, SSE when `"stream": true` |
 | Inference | Router | Model server `:8080` | The same requests, forwarded byte for byte |
 | Health | Router, kubelet | Model server | `GET /health`: 503 while the model loads, 200 when it is loaded |
-| Discovery | Router | Cluster DNS | A records of `llama-server-headless` (`clusterIP: None`) |
+| Discovery | Router | Kubernetes API (fallback: cluster DNS) | A watch on the EndpointSlices of `llama-server-headless` (`clusterIP: None`). The fallback reads the A records of the same Service each 2 s. |
 | Load | Scaler | Router | `GET /internal/load`: `{"queued", "inflight", "waiting_for_backend", "healthy_backends", "total_backends"}` |
 | Scaling | Scaler | Kubernetes API | `get` and `update` on `deployments/scale` of `llama-server` only |
 
@@ -208,7 +207,7 @@ Each decision has four parts: **Decision**, **Why**, **Alternatives considered**
 | 5.5 | Overflow to other backends before 429 | Router |
 | 5.6 | Retry only before the first byte | Router |
 | 5.7 | Active and passive health checks | Router |
-| 5.8 | DNS discovery of a headless Service | Router |
+| 5.8 | An EndpointSlice watch for discovery, with DNS as the fallback | Router |
 | 5.9 | Scaling on queue depth, not CPU | Scaler |
 | 5.10 | Scale to zero and the cold-start hold | Scaler and router |
 | 5.11 | Hysteresis | Scaler |
@@ -397,7 +396,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 |---|---|---|
 | Active | Router | One goroutine for each backend sends `GET /health` each 1 s (timeout 1 s). 2 failures in sequence remove the backend. 1 success adds it again. A new backend is unhealthy until its first 200. |
 | Passive | Router | A connection error or a backend timeout before the first byte on a real request removes the backend immediately. The requests in its queue go to other backends. The next good probe adds it again. |
-| Readiness | Kubelet | `GET /health` each 2 s, 2 failures. Only ready pods are in the DNS records of the headless Service. |
+| Readiness | Kubelet | `GET /health` each 2 s, 2 failures. Only ready pods are ready endpoints in the EndpointSlices (and in the DNS records) of the headless Service. |
 
 **Why.**
 
@@ -411,33 +410,40 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 
 | Option | Why not |
 |---|---|
-| Kubernetes readiness only | Slower: readiness (2 s × 2) plus the DNS refresh (2 s). It also does not see a connection error immediately. |
+| Kubernetes readiness only | Slower: readiness (2 s × 2) plus the discovery delay. It also does not see a connection error immediately. |
 | Passive checks only | A backend with no traffic is never checked. A loading backend gets real requests and returns 503. |
 | Outlier detection on error rates (Envoy) | Better for partial failures, but more code and more settings. |
 
 **Tradeoff.** Each backend gets one probe each second from each router replica. This is a very small cost. A probe timeout of 1 s can remove a backend that is very busy but correct.
 
-### 5.8 DNS discovery of a headless Service
+### 5.8 An EndpointSlice watch for discovery, with DNS as the fallback
 
-**Decision.** The router resolves `llama-server-headless` each 2 s. The Service has `clusterIP: None`, so DNS gives one A record for each ready pod.
+**Decision.** In Kubernetes, the router watches the EndpointSlices of `llama-server-headless` with a client-go informer (`DISCOVERY_MODE=endpointslices`). The Service has `clusterIP: None`. A backend is an endpoint that is ready (or has no `ready` value) and is not terminating. DNS polling each 2 s (`DISCOVERY_MODE=dns`) stays the default outside Kubernetes. It is also the fallback when the watch cannot start. Details: [router.md, section 6](docs/design/router.md#6-discovery-and-health).
 
 **Why.**
 
 - The router needs the list of pods. Per-pod queues, per-pod health and hashing to one pod are not possible behind one Service IP.
-- DNS needs no RBAC and no `client-go` dependency in the router.
-- The readiness probe already decides which pods are in the records.
-- 2 s is short compared to a cold start.
-- "No such host" means zero ready pods. Then the list becomes empty. For all other DNS errors, the router keeps the last list, because a DNS error gives no information about the pods.
+- DNS caches delay the list. On GKE, NodeLocal DNSCache keeps a `cluster.local` answer for up to 30 s. In the GKE failure test, a replacement pod was Ready approximately 4 s after the kill, but it joined the router only 27 to 32 s after the kill ([results/gke/README.md](results/gke/README.md)).
+- A watch gets each change from the API server when the EndpointSlice controller writes it. No cache and no poll interval are between them.
+- The slices also give the `terminating` condition. The router removes a pod when the pod starts to terminate or stops being ready.
+- The readiness probe still decides which pods are ready.
+- All sources call the same `Pool.Update`. Health checks, ejection and the queue moves do not change.
+- The RBAC is small: a namespaced Role with `get`, `list` and `watch` on `endpointslices` only (`deploy/base/router-rbac.yaml`).
+
+**Expected effect, not measured.** We expect that a new pod joins the router approximately 1 to 2 s after it is Ready: the EndpointSlice update, then the first good `/health` probe (each 1 s). We did not measure this on GKE or in kind yet.
 
 **Alternatives considered.**
 
 | Option | Why not |
 |---|---|
-| A `client-go` watch on EndpointSlices | Faster updates and more data, for example terminating pods. But it needs RBAC, a large dependency and more code. |
+| DNS polling only (the first design) | No RBAC, no client-go and less code. But on GKE, DNS caching made a new pod wait up to 30 s. It stays the default for other setups and the fallback. |
+| A shorter DNS interval | It does not help. The cache in NodeLocal DNSCache, not the interval, causes the delay. |
+| The Endpoints API (core/v1) | Deprecated. It has no `terminating` condition. |
+| A watch on Pods | The router must then apply the Service selector and read the readiness itself. The EndpointSlice controller does this already. |
 | A normal ClusterIP Service | kube-proxy selects the pod. The router cannot count slots or queues for each pod. |
 | A static `BACKENDS` list | Correct for docker compose and tests only. The router supports it. |
 
-**Tradeoff.** The router sees a new pod up to 2 s late. It also sees a removed pod up to 2 s late. The `preStop: sleep 15` on the model server covers the removal: the pod continues to serve while the router updates its list.
+**Tradeoff.** The router gets a large dependency (client-go) and needs RBAC. It also depends on the API server. If the API server stops, the informer keeps the last list and tries again. A RBAC error at startup makes the router wait 30 s and then use DNS. The Role cannot limit the list to one Service, because RBAC cannot filter on labels. Thus the router can read all EndpointSlices in `llm-serve`. They contain only pod IPs and ports.
 
 ### 5.9 Scaling on queue depth, not CPU
 
@@ -470,12 +476,12 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 1. A request arrives. No backend is healthy, so the router holds it and increases `waiting_for_backend`.
 2. The scaler polls `/internal/load` (each 2 s). It sees demand at 0 replicas. It sets 1 replica immediately, without a window (rule `cold_start`).
 3. Kubernetes starts a pod. On GKE, the cluster autoscaler can first add a node.
-4. The model loads. `/health` returns 200. The readiness probe passes, so the pod appears in DNS.
-5. The router finds the pod (DNS each 2 s) and probes it (each 1 s). The pool wakes all held requests.
+4. The model loads. `/health` returns 200. The readiness probe passes, so the pod becomes a ready endpoint of the Service.
+5. The router finds the pod (EndpointSlice watch, or DNS each 2 s) and probes it (each 1 s). The pool wakes all held requests.
 
 The scaler sets exactly 1 replica, not `ceil(waiting / 4)`. One replica stops the timeout. When that replica serves, the normal scale-up rule sees the real queue and adds more.
 
-**Measured.** In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, the median was 84.7 s (3 runs): approximately 47 s for the new node and 28 s for the image pull. With a node that already has the image, the median was 5.2 s. Refer to [results/gke/README.md](results/gke/README.md).
+**Measured (with DNS discovery).** All cold-start numbers in this section come from runs with DNS discovery, before the EndpointSlice watch. In kind, with the image already on the node, the median time to the first byte was 4.58 s (5 runs, `results/coldstart-kind.csv`). The three polling intervals (scaler 2 s, readiness 2 s, DNS 2 s) are a large part of this time. On GKE from 0 nodes, the median was 84.7 s (3 runs): approximately 47 s for the new node and 28 s for the image pull. With a node that already has the image, the median was 5.2 s. Refer to [results/gke/README.md](results/gke/README.md).
 
 **Why.** An idle e2-standard-2 llama node costs approximately 0.067 USD each hour and does no work. The router holds requests, so a cold start is slow but it is not an error.
 
@@ -843,7 +849,9 @@ Other choices:
 | The router stops | The full service stops (one replica). Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
 | The scaler stops | No autoscaling. The cluster keeps its size. At 0 replicas, requests wait 180 s and then get 503. | `up{job="scaler"}` = 0, no `scaler_decisions_total` increase |
 | The Kubernetes API fails, or a write gets Conflict | Read error: the scaler skips the tick. Write error: the next tick reads the state again and decides again. | `scaler_kube_api_errors_total`, scaler log |
-| A DNS error | The router keeps the last backend list. "No such host" means 0 pods and gives an empty list. | Router log "dns lookup failed" |
+| A DNS error (DNS mode or fallback) | The router keeps the last backend list. "No such host" means 0 pods and gives an empty list. | Router log "dns lookup failed" |
+| The EndpointSlice watch cannot start (no RBAC, API server down at startup) | After 30 s, the router uses DNS polling (`BACKEND_DNS`). Without `BACKEND_DNS`, it waits. | Router log "endpointslice watch did not sync; using fallback discovery" |
+| The API server stops after the start | The informer keeps the last list and tries the watch again. The health checks still remove dead pods. | client-go "Failed to watch" log lines |
 | The client disconnects | The router cancels the backend request. The model server stops the generation. A queued or held request leaves immediately. | `router_requests_total{status="499"}` |
 | The prompt is too long for a slot (more than 2048 tokens) | llama-server returns 400. The router sends it to the client without a retry. | `router_requests_total{status="400"}` |
 | The prompt cache uses too much RAM | The default `--cache-ram` is 8 GiB, which can cause an OOM kill in a 2 GiB pod. The image sets 512 MiB. | Container OOM events |
@@ -893,7 +901,7 @@ We compared the design documents with the code. Where they are different, the co
 | 8 | **GPU path** | Much higher throughput per replica. | An L4 node pool, and vLLM or llama.cpp with CUDA. The router and the scaler stay the same. The slot count becomes much larger. The cold start becomes longer, so a node cache for the weights becomes necessary. |
 | 9 | **Timeouts that depend on the prompt** (the fixed timeouts are done) | A long prompt needs more prompt-processing time than a short prompt. | Set the stream-idle limit for the first token from the prompt length. Use the measured prompt-processing speed. |
 | 10 | **A llama.cpp scheduling change (stretch goal)** | Better control of latency in the model server. | Candidate 1: a bounded internal queue that returns 503. The router already retries 503. Candidate 2: chunked prefill, so that a long prompt does not stop the decode of other slots. Candidate 3: an endpoint that gives the cached prefix hashes of each slot. The source build (5.15) can apply the patch. |
-| 11 | **Endpoints in place of DNS** | A new pod joins the router at once. | On GKE, DNS caching delayed a new pod by up to 30 s. The router can watch the EndpointSlices of the Service through the Kubernetes API. This needs RBAC to list and watch EndpointSlices. |
+| 11 | **Endpoints in place of DNS** (done, not measured on GKE) | A new pod joins the router at once. | Done: `DISCOVERY_MODE=endpointslices` (section 5.8). The router watches the EndpointSlices of the Service, with a Role for `get`, `list` and `watch`. On GKE, DNS caching delayed a new pod by up to 30 s. We did not measure the new delay on GKE yet. To measure it, run the failure test of [results/gke/README.md](results/gke/README.md) again and compare the "New pod in the router" column. |
 | 12 | **Leader election for the scaler** | Faster failover. | A `coordination.k8s.io` Lease, as [scaler.md](docs/design/scaler.md#more-than-one-replica-leader-election) gives. |
 
 ## 10. Interview cheat sheet
