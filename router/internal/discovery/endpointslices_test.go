@@ -1,11 +1,20 @@
 package discovery
 
 import (
+	"context"
+	"errors"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // Test helpers that build EndpointSlice objects.
@@ -105,4 +114,105 @@ func TestAddrsFromSlicesUnnamedPort(t *testing.T) {
 	if got := addrsFromSlices([]*discoveryv1.EndpointSlice{s}, "http"); len(got) != 0 {
 		t.Errorf("named lookup matched an unnamed port: %q", got)
 	}
+}
+
+// watchUpdates runs d and returns a function that waits for the next
+// update and compares it with want.
+func watchUpdates(t *testing.T, d Discoverer) func(want ...string) {
+	t.Helper()
+	updates := make(chan []string, 100)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		d.Run(ctx, func(a []string) { updates <- a })
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done // Run must stop its informer and return
+	})
+	return func(want ...string) {
+		t.Helper()
+		if want == nil {
+			want = []string{}
+		}
+		select {
+		case got := <-updates:
+			if !slices.Equal(got, want) {
+				t.Fatalf("update = %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no update, want %q", want)
+		}
+	}
+}
+
+func TestEndpointSlicesWatch(t *testing.T) {
+	ctx := context.Background()
+	a := slice("llama-a", httpPort, ep("10.0.0.1", yes, nil))
+	other := slice("other", httpPort, ep("10.9.9.9", yes, nil))
+	other.Labels[discoveryv1.LabelServiceName] = "other-service"
+	elsewhere := slice("elsewhere", httpPort, ep("10.8.8.8", yes, nil))
+	elsewhere.Namespace = "default"
+
+	client := fake.NewClientset(a, other, elsewhere)
+	// The fake clientset drops events that happen between the informer's
+	// list and its watch. So wait until the watch is open before the test
+	// changes anything.
+	watching := make(chan struct{})
+	var once sync.Once
+	client.PrependWatchReactor("endpointslices", func(k8stesting.Action) (bool, watch.Interface, error) {
+		once.Do(func() { close(watching) })
+		return false, nil, nil // let the default reactor make the watch
+	})
+	api := client.DiscoveryV1().EndpointSlices("llm-serve")
+	expect := watchUpdates(t, &EndpointSlices{
+		Client: client, Namespace: "llm-serve", Service: "llama-server-headless", PortName: "http",
+	})
+
+	// The first update is the initial list: only our Service, only our
+	// namespace.
+	expect("http://10.0.0.1:8080")
+	<-watching
+
+	// Scale up: a second slice appears.
+	b := slice("llama-b", httpPort, ep("10.0.0.2", no, nil))
+	if _, err := api.Create(ctx, b, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// The new pod is not ready yet: no update. Then it becomes ready.
+	b.Endpoints[0].Conditions.Ready = yes
+	if _, err := api.Update(ctx, b, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	expect("http://10.0.0.1:8080", "http://10.0.0.2:8080")
+
+	// A pod starts to terminate: it leaves at once.
+	a.Endpoints[0].Conditions = discoveryv1.EndpointConditions{Ready: no, Terminating: yes}
+	if _, err := api.Update(ctx, a, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	expect("http://10.0.0.2:8080")
+
+	// Scale to zero: every slice is deleted.
+	for _, name := range []string{"llama-a", "llama-b"} {
+		if err := api.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect()
+}
+
+func TestEndpointSlicesFallback(t *testing.T) {
+	// The API server refuses the list, as with a missing RBAC rule.
+	client := fake.NewClientset()
+	client.PrependReactor("list", "endpointslices", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(discoveryv1.Resource("endpointslices"), "", errors.New("no RBAC"))
+	})
+	expect := watchUpdates(t, &EndpointSlices{
+		Client: client, Namespace: "llm-serve", Service: "llama-server-headless", PortName: "http",
+		Fallback:    Static{Addrs: []string{"http://10.0.0.7:8080"}},
+		SyncTimeout: 200 * time.Millisecond,
+	})
+	expect("http://10.0.0.7:8080")
 }
