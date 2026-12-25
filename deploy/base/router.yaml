@@ -18,12 +18,24 @@ spec:
     spec:
       # SHUTDOWN_TIMEOUT (30 s) for running streams, plus a margin.
       terminationGracePeriodSeconds: 35
+      # The router reads EndpointSlices with this account (router-rbac.yaml).
+      serviceAccountName: router
       containers:
         - name: router
           image: router
           ports:
             - {name: http, containerPort: 8000}
           env:
+            # Watch the EndpointSlices of the headless Service. DNS caches
+            # (NodeLocal DNSCache on GKE) delayed new pods in the DNS mode.
+            - {name: DISCOVERY_MODE, value: endpointslices}
+            - {name: BACKEND_SERVICE, value: llama-server-headless}
+            - {name: BACKEND_PORT_NAME, value: http}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            # The fallback: the router polls this name if the watch cannot
+            # start (for example, a missing RBAC rule).
             - name: BACKEND_DNS
               value: llama-server-headless.llm-serve.svc.cluster.local:8080
             - {name: ROUTING_POLICY, value: least-outstanding}

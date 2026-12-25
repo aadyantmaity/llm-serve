@@ -61,8 +61,9 @@ spec:
             periodSeconds: 1
             failureThreshold: 60
           # readinessProbe: /health is 200 only when the model is loaded.
-          # Ready pods are the only A records of the headless Service, so
-          # this decides when the router can see the pod.
+          # Only ready pods are A records of the headless Service, and only
+          # ready pods have ready=true in its EndpointSlices. So this probe
+          # decides when the router can see the pod.
           readinessProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 2
@@ -78,14 +79,16 @@ spec:
           lifecycle:
             # At termination Kubernetes removes the pod from the Service at
             # the same time it runs preStop. In 15 s the router drops the pod
-            # (DNS refresh each 2 s) and running requests complete.
+            # (EndpointSlice watch, or DNS refresh each 2 s) and running
+            # requests complete.
             preStop:
               exec: {command: ["sleep", "15"]}
 ---
-# Headless Service: DNS gives one A record for each READY pod. The router
-# reads these records each 2 s (BACKEND_DNS) and balances itself. A normal
-# ClusterIP Service would hide the pods behind one virtual IP, and the
-# router could not count per-pod slots or queues.
+# Headless Service: the router needs one address for each READY pod. It
+# watches the EndpointSlices of this Service (DISCOVERY_MODE=endpointslices),
+# or it reads the DNS A records each 2 s (BACKEND_DNS, the fallback). Then it
+# balances itself. A normal ClusterIP Service would hide the pods behind one
+# virtual IP, and the router could not count per-pod slots or queues.
 apiVersion: v1
 kind: Service
 metadata:

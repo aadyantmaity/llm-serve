@@ -8,7 +8,8 @@
 # Why two named services (llama-1, llama-2) and not `deploy.replicas: 2`:
 #   the router takes a fixed BACKENDS list in compose. Two names give two
 #   stable URLs, and the router metrics then show one series per backend.
-#   In Kubernetes the router finds the pods through DNS instead (BACKEND_DNS).
+#   In Kubernetes the router watches the EndpointSlices of the headless
+#   Service instead (DISCOVERY_MODE=endpointslices, DNS as the fallback).
 name: llm-serve
 
 # Settings that both llama-server replicas share (YAML anchor).

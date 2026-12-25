@@ -1,0 +1,43 @@
+# RBAC for the router: least privilege, like scaler-rbac.yaml.
+#
+# With DISCOVERY_MODE=endpointslices, the router watches the EndpointSlices
+# of the llama-server-headless Service. So the Role:
+#   - is a namespaced Role, not a ClusterRole: the router can read the
+#     slices in llm-serve only;
+#   - grants get, list and watch on discovery.k8s.io endpointslices: a
+#     client-go informer needs list and watch. It has no resourceNames:
+#     the EndpointSlice controller makes the slice names (for example
+#     llama-server-headless-x7k2p), so they are not known in advance;
+#   - grants no write verbs, no pods, no secrets.
+# The router filters on the label kubernetes.io/service-name, but RBAC
+# cannot limit a list to a label. The Role thus allows a read of all the
+# slices in the namespace. They contain only pod IPs and ports.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: router
+  namespace: llm-serve
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: router
+  namespace: llm-serve
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: router
+  namespace: llm-serve
+subjects:
+  - kind: ServiceAccount
+    name: router
+    namespace: llm-serve
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: router
