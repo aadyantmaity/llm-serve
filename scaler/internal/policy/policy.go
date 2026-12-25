@@ -12,13 +12,18 @@ import (
 	"time"
 )
 
-// Sample is one successful poll of the router's /internal/load endpoint.
+// Sample is one successful poll of the router's /internal/load endpoint
+// (with several routers: the sum over the routers that answered).
 type Sample struct {
 	At                time.Time
 	Queued            int // waiting in per-backend queues
 	Inflight          int // being served by a backend right now
 	WaitingForBackend int // held by the router because no backend is healthy
 	HealthyBackends   int // backends the router currently considers healthy
+	// Partial is true when some routers did not answer. The counts are then
+	// a lower bound: the real demand is at least this high, maybe higher.
+	// A lower bound can justify a scale-up, never a scale-down.
+	Partial bool
 }
 
 // Demand is the number of requests that want a model-server slot right now.
@@ -74,6 +79,7 @@ const (
 	ReasonHighLoad     Reason = "high_load"     // sustained demand above target
 	ReasonPodsStarting Reason = "pods_starting" // would scale up, but new pods aren't ready yet
 	ReasonAtMax        Reason = "at_max"        // would scale up, but already at MaxReplicas
+	ReasonPartialData  Reason = "partial_data"  // some routers did not answer: no scale-down
 	ReasonIdleToZero   Reason = "idle_to_zero"  // no demand for IdleToZero
 	ReasonLowLoad      Reason = "low_load"      // demand fits in one fewer replica for the cooldown
 	ReasonSteady       Reason = "steady"        // nothing to do
@@ -94,6 +100,10 @@ type Decision struct {
 //  4. Scale up when demand per replica has exceeded the target for the whole
 //     ScaleUpWindow, to ceil(demand/target), capped by MaxScaleUpStep and
 //     MaxReplicas. Held while pods from the last scale-up are still starting.
+//     Partial samples count here: they are a lower bound of the demand.
+//     If rule 4 does not apply and the latest sample is partial (some
+//     routers did not answer), hold. Rules 5 and 6 also need a window with
+//     no partial sample.
 //  5. Scale to zero after IdleToZero of zero demand (only if MinReplicas is 0).
 //  6. Scale down by one replica when demand has fit in (current-1) replicas
 //     for the whole ScaleDownCooldown, and no scale event happened in that time.
@@ -125,6 +135,12 @@ func Decide(in Input, cfg Config) Decision {
 
 	if d, ok := scaleUp(in, cfg, latest); ok {
 		return d
+	}
+	// Some routers did not answer. The missing ones can hold any number of
+	// requests, so this is no reason to remove capacity. (scaleToZero and
+	// scaleDown also refuse a window with an older partial sample.)
+	if latest.Partial {
+		return hold(in, ReasonPartialData)
 	}
 	if d, ok := scaleToZero(in, cfg); ok {
 		return d
@@ -181,7 +197,7 @@ func scaleToZero(in Input, cfg Config) (Decision, bool) {
 		return Decision{}, false
 	}
 	window, covered := since(in.Samples, in.Now.Add(-cfg.IdleToZero))
-	if !covered {
+	if !covered || anyPartial(window) {
 		return Decision{}, false
 	}
 	for _, s := range window {
@@ -208,7 +224,7 @@ func scaleDown(in Input, cfg Config) (Decision, bool) {
 		return Decision{}, false
 	}
 	window, covered := since(in.Samples, in.Now.Add(-cfg.ScaleDownCooldown))
-	if !covered {
+	if !covered || anyPartial(window) {
 		return Decision{}, false
 	}
 	// Hysteresis: scale up triggers at demand > target*current; scale down
@@ -242,6 +258,18 @@ func since(samples []Sample, cutoff time.Time) (window []Sample, covered bool) {
 	// History is old enough but has nothing inside the window. Can't happen
 	// when the newest sample is from "now", but be safe: no data, no action.
 	return nil, false
+}
+
+// anyPartial reports whether a sample in window lacks some routers. A
+// scale-down needs the full window with data from all routers, in the same
+// way as it needs a window with no gaps.
+func anyPartial(window []Sample) bool {
+	for _, s := range window {
+		if s.Partial {
+			return true
+		}
+	}
+	return false
 }
 
 func hold(in Input, r Reason) Decision {
