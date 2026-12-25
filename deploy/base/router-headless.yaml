@@ -1,0 +1,21 @@
+# Headless Service for the router replicas (clusterIP: None).
+#
+# Clients use the normal `router` Service (router.yaml). This Service is for
+# the scaler: the scaler lists its EndpointSlices to find EVERY router pod,
+# reads /internal/load from each one and adds the counts. Each router knows
+# only its own requests, so one call through the `router` Service would see
+# only part of the demand. See docs/design/scaler.md.
+#
+# Prometheus also uses the DNS name of this Service, to scrape each router
+# pod (deploy/base/prometheus.yml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: router-headless
+  labels: {app: router}
+spec:
+  clusterIP: None
+  selector: {app: router}
+  ports:
+    # The scaler finds the port by this name (ROUTER_PORT_NAME).
+    - {name: http, port: 8000, targetPort: http}
