@@ -42,9 +42,10 @@ The Grafana dashboard has six panels: request rate, p50 and p99 latency, TTFT, q
 |---|---|---|
 | Namespace `llm-serve` | `namespace.yaml` | Kustomize puts all objects in this namespace. |
 | ServiceAccount, Role, RoleBinding `scaler` | `scaler-rbac.yaml` | Refer to `scaler.md`. |
+| ServiceAccount, Role, RoleBinding `router` | `router-rbac.yaml` | `get`, `list` and `watch` on `endpointslices` in `llm-serve` only. Refer to `router.md`, section 6. |
 | Deployment `llama-server` | `llama-server.yaml` | No `replicas` field. Refer to "The replicas field". |
 | Service `llama-server-headless` | `llama-server.yaml` | `clusterIP: None` |
-| Deployment and Service `router` | `router.yaml` | One replica, `BACKEND_DNS` |
+| Deployment and Service `router` | `router.yaml` | One replica, `DISCOVERY_MODE=endpointslices`, `BACKEND_DNS` as the fallback |
 | Deployment and Service `scaler` | `scaler.yaml` | One replica, `Recreate` strategy. The Service is only for Prometheus. |
 | Deployment and Service `prometheus`, ConfigMap `prometheus-config` | `prometheus.yaml`, `prometheus.yml` | DNS service discovery, no RBAC |
 
@@ -130,7 +131,7 @@ The router, the scaler and Prometheus request little CPU (0.2, 0.05 and 0.1). Th
 | Probe | Settings | Reason |
 |---|---|---|
 | startupProbe | `/health`, each 1 s, 60 failures | The model load can be slow on a new node, because the page cache is empty. The other probes start only after this probe succeeds. Thus a slow load does not cause a restart. |
-| readinessProbe | `/health`, each 2 s, 2 failures | `/health` returns 200 only after the model load. Only ready pods are in the DNS records of the headless Service. Thus this probe decides when the router can see the pod. |
+| readinessProbe | `/health`, each 2 s, 2 failures | `/health` returns 200 only after the model load. Only ready pods are ready endpoints in the EndpointSlices (and in the DNS records) of the headless Service. Thus this probe decides when the router can see the pod. |
 | livenessProbe | `/health`, each 10 s, timeout 5 s, 3 failures | It restarts a server that does not answer. It tolerates 30 s of failures, because a busy CPU can answer late. A restart costs a cold start. |
 
 The router also does its own health checks each second. Thus the router can stop sending requests to a pod before Kubernetes marks the pod not ready.
@@ -138,7 +139,7 @@ The router also does its own health checks each second. Thus the router can stop
 **Termination.** llama-server stops immediately on SIGTERM. It does not wait for the running requests. The pod uses these settings:
 
 1. Kubernetes removes the pod from the Service and runs `preStop: sleep 15` at the same time.
-2. In these 15 seconds, the DNS records do not include the pod. The router removes the pod at its next DNS refresh (2 s). The running requests complete.
+2. In these 15 seconds, the EndpointSlice marks the pod as terminating, and the DNS records do not include the pod. The router removes the pod when the watch reports the change (or at its next DNS refresh, 2 s, in DNS mode). The running requests complete.
 3. Then Kubernetes sends SIGTERM. The server stops.
 4. `terminationGracePeriodSeconds: 30` is longer than the sleep. It is also equal to the notice time of a Spot VM.
 
@@ -439,7 +440,7 @@ The time has three parts:
 
 1. **The scaler decision: 0.4 to 1.3 s.** The scaler polls the router each 2 s.
 2. **The pod start: approximately 1.5 to 3.4 s more.** This includes the container creation, the model load and the readiness probe (each 2 s).
-3. **The router: approximately 0 to 1.4 s more.** The router reads the DNS records each 2 s, and then it checks `/health`.
+3. **The router: approximately 0 to 1.4 s more.** The router reads the DNS records each 2 s, and then it checks `/health`. (These runs used DNS discovery. The router now watches EndpointSlices. We did not measure the cold start again.)
 
 The Ready times come from `kubectl get` each 0.2 s. Thus they have an error of approximately 0.3 s.
 
@@ -475,5 +476,5 @@ The cold start on GKE from 0 nodes is thus much longer than in kind. We measured
 
 Two more differences that we found on GKE:
 
-- **DNS caching.** NodeLocal DNSCache keeps a `cluster.local` answer for up to 30 s. The router thus sees a new pod up to 30 s late. In kind, CoreDNS uses a TTL of 5 s.
+- **DNS caching.** NodeLocal DNSCache keeps a `cluster.local` answer for up to 30 s. With DNS discovery, the router thus saw a new pod up to 30 s late. In kind, CoreDNS uses a TTL of 5 s. The router now watches EndpointSlices, and DNS is only the fallback. We did not measure the effect on GKE yet.
 - **CPU speed.** One e2 thread is much slower than one M4 core. The router needs `BACKEND_STREAM_IDLE_TIMEOUT=180s`, because a long prefill sends no bytes for more than 30 s.

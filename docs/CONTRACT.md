@@ -16,12 +16,15 @@ Go module: `github.com/aadyantmaity/llm-serve/router`
 - The router listens on port **8000**.
 - `GET /metrics` on port 8000 gives the Prometheus metrics.
 - Public API: `POST /v1/completions`, `POST /v1/chat/completions` and `GET /healthz`. The API has the OpenAI shape and supports streaming.
-- The router finds the model servers in one of two ways:
+- The router finds the model servers in one of three ways:
 
   | Setting | Example | Use |
   |---|---|---|
   | `BACKENDS` | `http://a:8080,http://b:8080` | A fixed list for docker compose and tests. |
-  | `BACKEND_DNS` | `llama-server-headless.llm-serve.svc.cluster.local:8080` | Kubernetes. The router reads the A records of the headless Service each 2 seconds. |
+  | `BACKEND_DNS` (with `DISCOVERY_MODE=dns`, the default) | `llama-server-headless.llm-serve.svc.cluster.local:8080` | The router reads the A records of the headless Service each 2 seconds. |
+  | `DISCOVERY_MODE=endpointslices`, `BACKEND_SERVICE`, `POD_NAMESPACE`, `BACKEND_PORT_NAME` | `llama-server-headless`, `llm-serve`, `http` | Kubernetes. The router watches the EndpointSlices of the headless Service. It uses the endpoints that are ready and not terminating. `BACKEND_DNS` is the fallback. |
+
+- In `endpointslices` mode, the router needs a ServiceAccount with `get`, `list` and `watch` on `discovery.k8s.io` `endpointslices` in its namespace (`deploy/base/router-rbac.yaml`).
 
 - `ROUTING_POLICY` has one of these values: `round-robin`, `least-outstanding` or `prefix-hash`. The `prefix-hash` policy uses consistent hashing with a load limit.
 - `GET /internal/load` gives this JSON. The scaler reads it.

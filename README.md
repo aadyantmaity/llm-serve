@@ -33,7 +33,6 @@ flowchart LR
     router["Router (Go)<br/>policy, queues, retries,<br/>cold-start hold"]
     scaler["Scaler (Go)"]
     api[["Kubernetes API server"]]
-    dns[["Headless Service DNS"]]
 
     subgraph llama["llama node pool, 0 to 4 nodes"]
         ls1["llama-server pod 1"]
@@ -45,7 +44,7 @@ flowchart LR
     router --> ls1
     router --> ls2
     router --> lsn
-    router -.->|"pod list each 2 s"| dns
+    router -.->|"watch EndpointSlices (pod list)"| api
     scaler -->|"GET /internal/load each 2 s"| router
     scaler -->|"update deployments/scale"| api
     api -->|"create and delete pods"| llama
@@ -67,7 +66,7 @@ For the full design, refer to [DESIGN.md](DESIGN.md).
 - A bounded FIFO queue for each model server. 429 with `Retry-After` only when all queues are full.
 - Retries on a different model server before the first response byte only.
 - Active and passive health checks.
-- Discovery from a static list or from the DNS records of a headless Service.
+- Discovery from a static list, from the DNS records of a headless Service, or from a watch on the EndpointSlices of that Service (the Kubernetes default).
 - A cold-start hold: requests wait while no model server is ready.
 - Streaming without added delay: a flush after each read.
 - Prometheus metrics with LLM-sized buckets, including the time to first token.

@@ -26,7 +26,10 @@ curl localhost:8000/internal/load
 curl localhost:8000/metrics | grep ^router_
 ```
 
-For a real model server, set `BACKENDS` to the llama-server address (port 8080). For Kubernetes, set `BACKEND_DNS=llama-server-headless.llm-serve.svc.cluster.local:8080`. Do not set `BACKENDS` in that case.
+For a real model server, set `BACKENDS` to the llama-server address (port 8080). For Kubernetes, do not set `BACKENDS`. Set these variables:
+
+- `DISCOVERY_MODE=endpointslices`, `BACKEND_SERVICE=llama-server-headless` and `POD_NAMESPACE` (from the downward API). The router watches the EndpointSlices of the Service. The pod needs the ServiceAccount of `deploy/base/router-rbac.yaml`.
+- `BACKEND_DNS=llama-server-headless.llm-serve.svc.cluster.local:8080`. In `endpointslices` mode, this is the fallback. Without `DISCOVERY_MODE`, the router polls this name each 2 s.
 
 ## Backend timeouts
 
