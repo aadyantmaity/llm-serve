@@ -44,7 +44,7 @@ Each component has a detailed design document. This document gives the summary a
 - Answer quality. The project examines the serving system, not the model.
 - GPU serving. Section 9 gives the GPU path.
 - Authentication, TLS, per-user rate limits and billing.
-- High availability of the router and the scaler. Each runs as one replica (section 8).
+- High availability of the scaler. It runs as one replica (section 8). The router runs 2 replicas on GKE (section 5.22), but both are on the one system node.
 - More than one model, and LoRA adapters.
 - Changes to llama.cpp. A scheduling change is a stretch goal only (section 9).
 
@@ -101,7 +101,7 @@ flowchart LR
     router --> lsn
     router -.->|"A records each 2 s"| dns
     router -.->|"GET /health each 1 s, each pod"| ls1
-    scaler -->|"GET /internal/load each 2 s"| router
+    scaler -->|"GET /internal/load each 2 s,<br/>each router pod"| router
     scaler -->|"update deployments/scale"| api
     api -->|"create and delete pods"| llama
     prom -.->|"scrape /metrics"| router
@@ -111,9 +111,9 @@ flowchart LR
 
 | Component | Language | Function | Replicas |
 |---|---|---|---|
-| Router | Go | Receives OpenAI-style requests. Selects a backend with a routing policy. Keeps a bounded queue for each backend. Streams the answer back. Gives the load to the scaler. | 1 |
+| Router | Go | Receives OpenAI-style requests. Selects a backend with a routing policy. Keeps a bounded queue for each backend. Streams the answer back. Gives the load to the scaler. | 2 on GKE, 1 in kind and compose |
 | Model server | C++ (llama.cpp `llama-server`) | Runs the model with 4 slots and continuous batching. The model file is in the image. | 0 to 4 |
-| Scaler | Go | Reads the demand from the router each 2 seconds. Sets the replica count of the `llama-server` Deployment. | 1 |
+| Scaler | Go | Reads the demand from each router each 2 seconds and adds it. Sets the replica count of the `llama-server` Deployment. | 1 |
 | Prometheus | | Collects the metrics of all components. For demos and benchmarks only. | 1 |
 
 The interfaces between the components are in [docs/CONTRACT.md](docs/CONTRACT.md):
@@ -124,8 +124,8 @@ The interfaces between the components are in [docs/CONTRACT.md](docs/CONTRACT.md
 | Inference | Router | Model server `:8080` | The same requests, forwarded byte for byte |
 | Health | Router, kubelet | Model server | `GET /health`: 503 while the model loads, 200 when it is loaded |
 | Discovery | Router | Cluster DNS | A records of `llama-server-headless` (`clusterIP: None`) |
-| Load | Scaler | Router | `GET /internal/load`: `{"queued", "inflight", "waiting_for_backend", "healthy_backends", "total_backends"}` |
-| Scaling | Scaler | Kubernetes API | `get` and `update` on `deployments/scale` of `llama-server` only |
+| Load | Scaler | Each router pod | `GET /internal/load`: `{"queued", "inflight", "waiting_for_backend", "healthy_backends", "total_backends"}`. The scaler finds the router pods in the EndpointSlices of `router-headless`. |
+| Scaling | Scaler | Kubernetes API | `get` and `update` on `deployments/scale` of `llama-server` only, and `list` on `endpointslices` |
 
 **Where the state is.** The router keeps all request state in memory: the queues, the in-flight counts and the health of each backend. The scaler keeps only a short history of load samples. The model servers keep their KV caches. Nothing uses a database.
 
@@ -222,6 +222,7 @@ Each decision has four parts: **Decision**, **Why**, **Alternatives considered**
 | 5.19 | Cloud Build for the amd64 images | Infrastructure |
 | 5.20 | Metrics: TTFT and LLM-sized buckets | Observability |
 | 5.21 | Benchmark method | Measurement |
+| 5.22 | Several router replicas | Router and scaler |
 
 ### 5.1 Go for the router and the scaler
 
@@ -317,7 +318,7 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 | Rendezvous hashing | The same locality and remapping properties. But each pick computes one hash for each backend. |
 | KV-aware routing that reads the slot state of each model server | The best cache hit rate. But it needs a new protocol with the model server. Section 9 gives this as a next step. |
 
-**Tradeoff.** `prefix-hash` depends on a good key. A completion prompt shorter than 512 bytes gets a new key when it becomes longer. Thus clients must send `X-Session-ID` for stickiness. The load in the capacity formula is the view of one router replica only.
+**Tradeoff.** `prefix-hash` depends on a good key. A completion prompt shorter than 512 bytes gets a new key when it becomes longer. Thus clients must send `X-Session-ID` for stickiness. The load in the capacity formula is the view of one router replica only (section 5.22).
 
 ### 5.4 A bounded queue for each backend, and 429
 
@@ -554,6 +555,8 @@ Other safe rules:
 
 **Tradeoff.** After an outage, a scale-up also waits for a full new window (10 s). Scale from zero still works on the first good sample.
 
+**Several routers.** The same rule applies when no router answers. When only some routers answer, the scaler keeps a partial sample: it can scale up on it, but not scale down (section 5.22).
+
 ### 5.13 The scale subresource and least-privilege RBAC
 
 **Decision.** The scaler calls `GetScale` and `UpdateScale` on `deployments/scale`. Its Role gives only these permissions. Details: [scaler.md](docs/design/scaler.md#rbac-least-privilege).
@@ -562,6 +565,7 @@ Other safe rules:
 |---|---|---|---|
 | `apps` | `deployments/scale` | `llama-server` | `get`, `update` |
 | `apps` | `deployments` | `llama-server` | `get` |
+| `discovery.k8s.io` | `endpointslices` | (all, see 5.22) | `list` |
 
 **Why.**
 
@@ -828,6 +832,67 @@ Other choices:
 
 **Tradeoff.** The benchmarks run on an Apple M4, not on GKE. The M4 has performance and efficiency cores, and macOS does not let a process select its cores. Thus the numbers show the shape of the results, not GKE values. `results/README.md` gives the thread settings and this limit.
 
+### 5.22 Several router replicas
+
+**Decision.** The GKE overlay runs 2 router replicas, with a PodDisruptionBudget (`maxUnavailable: 1`). kind and docker compose keep 1. The scaler reads `/internal/load` from **each** router pod and adds the counts. It finds the pods in the EndpointSlices of a new headless Service, `router-headless`. The routers do not share state. Details: [router.md, section 7a](docs/design/router.md#7a-several-router-replicas) and [scaler.md](docs/design/scaler.md#several-router-replicas).
+
+**Why.**
+
+- With one router, a router crash, a rollout or an eviction stops the full service. With 2 routers, the other router continues to serve and to hold requests during a cold start.
+- Each router knows only its own requests. A `GET` through the `router` Service goes to one random router. The scaler would then see only part of the demand, and it could scale down under load.
+
+**How the scaler adds the load.**
+
+| Field | Combination | Reason |
+|---|---|---|
+| `queued`, `inflight`, `waiting_for_backend` | sum | Each request is in exactly one router. |
+| `healthy_backends`, `total_backends` | maximum | All routers see the same pods. A sum would count each pod N times. |
+
+**The rule for a router that does not answer.** A sum without one router is a **lower bound** of the demand.
+
+| Routers that answer | Result |
+|---|---|
+| All | A complete sample. All rules apply. |
+| Some | A partial sample. The scaler can scale up and cold-start on it. It does not scale down or scale to zero while a window contains a partial sample. Otherwise it holds with `partial_data`. |
+| None, or the EndpointSlice list fails or is empty | No data. The history is deleted (5.12). |
+
+A lower bound is safe for a scale-up: the real demand is at least this high. It is not safe for a scale-down: the missing router can hold many requests. This keeps the rule of 5.12: missing data can delay a scale-down, but it cannot cause one. A router that never answers blocks scale-down until it leaves the Service. `scaler_routers_missing` shows it. The scaler lists **all** endpoints, also the ones that are not ready. Thus a terminating router that completes its streams gives partial data. It does not disappear from the count without a sign.
+
+**The hash ring.** `prefix-hash` must send a key to the same pod from each router. The hash is SHA-256, the same in each process (5.3). The ring depends only on the set of addresses: the router sorts the addresses and the ring points. A test builds two pools that find the backends in different orders and checks that each key has the same home.
+
+**The per-router limits (a known tradeoff).** `MAX_INFLIGHT_PER_BACKEND`, `MAX_QUEUE_PER_BACKEND` and the bounded-load capacity are for each router. With N routers, a backend can get up to N × 4 requests at the same time. llama-server runs 4 and keeps the others in its own queue. We keep the limits for each router, and we do not divide them by N:
+
+- kube-proxy balances connections, not requests. A client with keep-alive connections can send most requests to one router. A divided limit would then leave slots free and return 429 too early.
+- N changes during a rollout (a surge pod) and when a router stops. A divided limit is then wrong.
+- The scaler signal stays correct. A request that waits inside llama-server counts as `inflight` in its router, so the summed demand is the same as with one router.
+
+The cost: with 2 routers, some requests can wait inside llama-server, where the router cannot move them. 429 starts at 2 × the capacity of one router. The bounded-load cap is approximate. **Recommended setting:** keep `MAX_INFLIGHT_PER_BACKEND` = `--parallel` = 4. If a strict limit on each pod is more important than the use of all slots, set it to `--parallel / N` by hand. We did not measure either setting with 2 routers.
+
+**Other changes for several routers.**
+
+- Prometheus scrapes each router pod through `router-headless` (`dns_sd_configs`). Through the `router` Service, each scrape went to a random router.
+- The Grafana queries add the per-router gauges with `sum()`, and count each backend once with `max by (backend)`.
+
+**Alternatives considered.**
+
+| Option | Why not |
+|---|---|
+| The scaler reads `sum(...)` of the router metrics from Prometheus | Prometheus becomes a part of the control loop. Its scrape interval (5 s) adds delay to scale from zero, and the in-cluster Prometheus has no high availability. |
+| DNS A records of `router-headless` in the scaler | No RBAC. But the DNS records contain only ready pods. A terminating router with running streams then disappears from the sum without a sign. NodeLocal DNSCache can also keep an old answer for up to 30 s (deploy.md). |
+| A client-go watch (informer) on EndpointSlices | Also correct. But it needs `watch` in the Role and a cache that can be late. A list each 2 s is simpler and is a very small load on the API server. |
+| Shared state between routers (for example, Redis) | A global view for the limits and for bounded loads. But it adds a dependency and a network call to each request (5.3, section 9). |
+| Divide the limits by the router count | See the per-router limits above. |
+| Scale down on partial data, with the missing router counted as 0 | A router that does not answer could then cause a scale-down under load. |
+
+**Tradeoff.**
+
+- Both routers run on the one system node. They do not protect against the loss of that node. The second router requests 0.2 CPU more on that node.
+- The `list` permission on EndpointSlices cannot use `resourceNames`. The scaler can read the slices of all Services in `llm-serve` (pod IPs and ports only).
+- A router rollout or a router that does not answer delays scale-down by at least one cooldown.
+- The router has no `preStop` delay. On SIGTERM, it stops accepting connections at once, and kube-proxy can still send a new connection to it for a short time. With 2 routers, the client can retry on the other router.
+- The GKE benchmark scripts read `/internal/load` and `/metrics` through `kubectl port-forward svc/router`, which connects to one router pod. With 2 routers, these values show one router only. Run the benchmarks with 1 router, or change the scripts to read each pod.
+- Nothing in this section is measured on GKE yet.
+
 ## 6. Failure modes
 
 | What fails | What happens | How we see it |
@@ -840,7 +905,8 @@ Other choices:
 | A model server fails during a stream | The router cannot retry. It aborts the client connection, so that the partial answer does not look complete. | `router_requests_total` with status 200 and a short duration, router log "backend failed after the response started" |
 | A llama node stops, or Google stops a Spot VM (30 s notice) | The pods on the node stop. `preStop: sleep 15` gives running requests time to complete. The new pod needs a new node, so the next requests can wait in the cold-start hold. | Node events, `router_backend_healthy`, `router_waiting_for_backend` |
 | No capacity for a new pod (Spot not available, 3 nodes reached, or a CPU or IP quota) | The pod stays Pending. The `pods_starting` rule holds further scale-ups for a maximum of 3 minutes. Requests get 429 or, at 0 replicas, 503 after 180 s. | Pending pods, `scaler_decisions_total{reason="pods_starting"}` or `{reason="at_max"}` |
-| The router stops | The full service stops (one replica). Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
+| The router stops (one replica: kind, compose) | The full service stops. Running requests are lost. The scaler gets no data and keeps the replica count. The Deployment starts the router again. | `up{job="router"}` = 0, `scaler_poll_errors_total`, scaler log "poll router load failed" |
+| One router of 2 stops (GKE) | Its running requests and its queues are lost. New connections go to the other router. The scaler gets partial data until the pod leaves the EndpointSlice: it can scale up, but it does not scale down. | `up{job="router"}` = 0 for one `instance`, `scaler_routers_missing` > 0, `scaler_decisions_total{reason="partial_data"}` |
 | The scaler stops | No autoscaling. The cluster keeps its size. At 0 replicas, requests wait 180 s and then get 503. | `up{job="scaler"}` = 0, no `scaler_decisions_total` increase |
 | The Kubernetes API fails, or a write gets Conflict | Read error: the scaler skips the tick. Write error: the next tick reads the state again and decides again. | `scaler_kube_api_errors_total`, scaler log |
 | A DNS error | The router keeps the last backend list. "No such host" means 0 pods and gives an empty list. | Router log "dns lookup failed" |
@@ -859,14 +925,15 @@ We compared the design documents with the code. Where they are different, the co
 | 2 | [docs/design/router.md](docs/design/router.md), section 5 | (Fixed.) The document did not give the non-streamed case. Section 5 now gives it, and section 5a gives the timeouts. | For a non-streamed request, llama-server sends the headers after the full generation. A model server failure or a request timeout during generation occurs before the first byte. Thus the router retries the full request and ejects the backend (`router/internal/proxy/server.go`). |
 | 3 | `deploy/cloudbuild.yaml` and [docs/design/deploy.md](docs/design/deploy.md), "Images and Cloud Build" | BuildKit is necessary because the Dockerfiles use cache mounts. | Only `docker/scaler/Dockerfile` uses `RUN --mount=type=cache`. BuildKit is still necessary for `--platform=$BUILDPLATFORM` and the per-Dockerfile `.dockerignore` files. |
 | 4 | [docs/design/model-server.md](docs/design/model-server.md), "Configuration" | "The Kubernetes manifest will set the same variables." | The manifest sets `LLAMA_ARG_THREADS`, `LLAMA_ARG_N_PARALLEL`, `LLAMA_ARG_CTX_SIZE` and `LLAMA_ARG_ENDPOINT_METRICS`. The other values (`CONT_BATCHING`, `KV_UNIFIED`, `CACHE_RAM`) come from the image `ENV`. We changed the sentence to the present tense. |
-| 5 | [docs/design/router.md](docs/design/router.md), section 3 and section 10 | Each router replica balances its own share, and the hash ring is the same in all replicas. | Correct for routing. But the scaler reads `/internal/load` from one router through the Service. With two router replicas, the scaler sees only part of the demand. Thus `deploy/base/router.yaml` has exactly one replica. |
+| 5 | [docs/design/router.md](docs/design/router.md), section 3 and section 10 | (Fixed.) Each router replica balances its own share, and the hash ring is the same in all replicas. | The scaler read `/internal/load` from one router through the Service. Now it reads each router pod and adds the counts (section 5.22). |
 
 ## 8. Known limitations
 
 | Limitation | Effect | Section |
 |---|---|---|
-| One router replica | The router is a single point of failure. A router restart loses the queues and the running streams. | 5.2, 9 |
-| The load is the view of one router | With more router replicas, each replica balances only its own requests. The scaler reads only one router. | 5.3, 7 |
+| One router replica in kind and compose; 2 routers on one node on GKE | In kind and compose, the router is a single point of failure. On GKE, the loss of the system node stops both routers. A router restart loses its queues and its running streams. | 5.2, 5.22 |
+| Limits and bounded loads for each router | With N routers, a backend can get up to N × `MAX_INFLIGHT_PER_BACKEND` requests. Each router balances only its own requests. | 5.3, 5.22 |
+| A silent router blocks scale-down | While a router in the EndpointSlices does not answer, the scaler does not scale down. | 5.22 |
 | Early binding to a backend | A queued request stays on its backend. It does not move when a different backend becomes free. It moves only when its backend leaves the routing set (ejected, unhealthy or removed). | 5.4 |
 | Fixed backend timeouts | The first-byte, stream-idle and request timeouts are the same for all requests. A very long prompt that takes more than 30 s of prompt processing fails with a stream-idle timeout. Increase `BACKEND_STREAM_IDLE_TIMEOUT` for long prompts. | 6 |
 | No retry after the first byte | A model server failure cuts the running streams. The client must retry. | 5.6 |
@@ -883,7 +950,7 @@ We compared the design documents with the code. Where they are different, the co
 
 | # | Change | Why | How |
 |---|---|---|---|
-| 1 | **More router replicas** | Remove the single point of failure. | The scaler resolves a headless Service for the router pods and adds the `/internal/load` values of all pods. Alternative: the scaler reads `sum(router_backend_queue_depth)` from Prometheus. Each replica keeps its local view for routing. |
+| 1 | **Routers on different nodes** (2 replicas are done, 5.22) | Survive the loss of one node. | A second system node and a pod anti-affinity rule for the router. A `preStop` delay on the router, so that a rollout does not refuse new connections. Measure 1 and 2 routers on GKE. |
 | 2 | **Shared load state** (only if necessary) | A global view of the load for `least-outstanding` and bounded loads. | A shared store (for example Redis) with load counts. It adds a network call to each request and a new dependency. First, measure if local views are a problem. Power-of-two-choices on local views is a cheaper improvement. |
 | 3 | **KV-aware routing** | More cache hits than a hash. | Read the slot state of each model server (`GET /slots`, `llamacpp:*` metrics) and score each backend by cached prefix and queue length. This is the method of the Gateway API Inference Extension. |
 | 4 | **Request priority** | Interactive requests must not wait behind batch requests. | Two FIFO queues in each `Limiter`, with a strict priority or a weighted share. Then per-client fair queueing. |
@@ -927,3 +994,6 @@ The quotas allow 8 E2 vCPUs and 4 nodes, so each llama node is an e2-standard-2 
 
 **10. How do you know that your benchmark numbers are correct?**
 TTFT comes from the client: llama-server sends the headers with the first token, so the k6 time to the first byte is the TTFT. Each request generates exactly `max_tokens` tokens, and each session has a unique prefix. k6 uses an open arrival model, and each cell starts new servers and runs 3 times.
+
+**11. How do several routers work together?**
+They do not talk to each other. Each router finds and probes the pods itself. The hash ring depends only on the set of pod addresses, so a key has the same home in each router. The scaler lists the EndpointSlices of `router-headless`, reads `/internal/load` from each router and adds the counts. If one router does not answer, the sum is a lower bound: the scaler can scale up on it, but it does not scale down. The slot and queue limits are for each router, so with 2 routers a pod can get up to 8 requests. We accept this, because the scaler still sees the full demand.
