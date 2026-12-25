@@ -12,6 +12,9 @@ type Metrics struct {
 	Decisions       *prometheus.CounterVec // label: reason
 	ScaleEvents     *prometheus.CounterVec // label: direction (up, down)
 	PollErrors      prometheus.Counter
+	PartialPolls    prometheus.Counter
+	RoutersAnswered prometheus.Gauge
+	RoutersMissing  prometheus.Gauge
 	APIErrors       prometheus.Counter
 	LastColdStart   prometheus.Gauge
 }
@@ -44,6 +47,18 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "scaler_poll_errors_total",
 			Help: "Failed polls of the router's /internal/load.",
 		}),
+		PartialPolls: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "scaler_partial_polls_total",
+			Help: "Polls where some routers answered and some did not (no scale-down on this data).",
+		}),
+		RoutersAnswered: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "scaler_routers_answered",
+			Help: "Routers that answered at the last poll.",
+		}),
+		RoutersMissing: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "scaler_routers_missing",
+			Help: "Known routers that did not answer at the last poll with data.",
+		}),
 		APIErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "scaler_kube_api_errors_total",
 			Help: "Failed reads or writes of the Deployment scale subresource.",
@@ -54,6 +69,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 	}
 	reg.MustRegister(m.DesiredReplicas, m.CurrentReplicas, m.Demand, m.Decisions,
-		m.ScaleEvents, m.PollErrors, m.APIErrors, m.LastColdStart)
+		m.ScaleEvents, m.PollErrors, m.PartialPolls, m.RoutersAnswered, m.RoutersMissing,
+		m.APIErrors, m.LastColdStart)
 	return m
 }
