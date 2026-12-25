@@ -44,9 +44,10 @@ func (s Static) Run(ctx context.Context, update func([]string)) {
 // needs: per-pod queues, per-pod health, and consistent hashing onto
 // specific pods are impossible through one kube-proxy virtual IP.
 //
-// Polling every 2s is simpler than watching the Endpoints API with
-// client-go, needs no RBAC permissions, and is fast enough: a new pod
-// takes far longer than 2s to load the model.
+// DNS polling needs no RBAC and no client-go, so it is the default
+// outside Kubernetes and the fallback for EndpointSlices. In a cluster,
+// prefer EndpointSlices: DNS caches (GKE NodeLocal DNSCache) can return
+// answers up to 30s old, so a new pod joins late.
 type DNS struct {
 	Host     string
 	Port     string
