@@ -17,7 +17,8 @@
 # Usage, from the repo root:  scaler/e2e/kind.sh
 set -euo pipefail
 
-CLUSTER=llm-serve-test
+# Override to run next to another kind cluster with this name.
+CLUSTER=${CLUSTER:-llm-serve-test}
 NS=llm-serve
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
@@ -82,7 +83,12 @@ check_can no update deployments.apps/router --subresource=scale -n "$NS"
 check_can no list pods -n "$NS"
 check_can no get secrets -n "$NS"
 check_can no update deployments.apps/llama-server --subresource=scale -n default
-log "RBAC: scaler SA can get/update llama-server scale and nothing else checked"
+# Multi-router mode (ROUTER_SERVICE): list the router EndpointSlices, nothing more.
+check_can yes list endpointslices.discovery.k8s.io -n "$NS"
+check_can no watch endpointslices.discovery.k8s.io -n "$NS"
+check_can no update endpointslices.discovery.k8s.io -n "$NS"
+check_can no list endpointslices.discovery.k8s.io -n default
+log "RBAC: scaler SA can get/update llama-server scale, list endpointslices, and nothing else checked"
 
 # Kubeconfig for the scaler ServiceAccount (short-lived token).
 SERVER=$(kctl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
