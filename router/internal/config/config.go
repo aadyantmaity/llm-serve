@@ -127,7 +127,7 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&c.DNSInterval, "dns-interval", envDur("DNS_REFRESH_INTERVAL", 2*time.Second), "how often to re-resolve BACKEND_DNS (env DNS_REFRESH_INTERVAL)")
 	fs.StringVar(&c.DiscoveryMode, "discovery-mode", stringEnv("DISCOVERY_MODE", DiscoveryDNS), "dns | endpointslices (env DISCOVERY_MODE)")
 	fs.StringVar(&c.BackendService, "backend-service", stringEnv("BACKEND_SERVICE", ""), "headless Service whose EndpointSlices to watch (env BACKEND_SERVICE)")
-	fs.StringVar(&c.BackendPortName, "backend-port-name", stringEnv("BACKEND_PORT_NAME", "http"), "EndpointSlice port name of the backends (env BACKEND_PORT_NAME)")
+	fs.StringVar(&c.BackendPortName, "backend-port-name", stringEnv("BACKEND_PORT_NAME", "http"), "EndpointSlice port name of the backends; empty matches an unnamed port (env BACKEND_PORT_NAME)")
 	fs.StringVar(&c.Namespace, "namespace", stringEnv("POD_NAMESPACE", ""), "namespace of the backend Service; set it with the downward API (env POD_NAMESPACE)")
 	fs.StringVar(&c.Policy, "policy", stringEnv("ROUTING_POLICY", PolicyLeastOutstanding), "round-robin | least-outstanding | prefix-hash (env ROUTING_POLICY)")
 	fs.IntVar(&c.MaxInflightPerBackend, "max-inflight", envInt("MAX_INFLIGHT_PER_BACKEND", 4), "concurrent requests per backend; match llama-server --parallel (env MAX_INFLIGHT_PER_BACKEND)")
@@ -176,9 +176,6 @@ func (c Config) Validate() error {
 		}
 		if c.Namespace == "" {
 			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices needs POD_NAMESPACE"))
-		}
-		if c.BackendPortName == "" {
-			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices needs BACKEND_PORT_NAME"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("unknown DISCOVERY_MODE %q (want dns or endpointslices)", c.DiscoveryMode))
