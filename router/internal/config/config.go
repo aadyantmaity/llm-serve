@@ -25,16 +25,31 @@ const (
 	PolicyPrefixHash       = "prefix-hash"
 )
 
+// Discovery modes accepted by DISCOVERY_MODE. They apply only when the
+// router does not use a static BACKENDS list.
+const (
+	DiscoveryDNS            = "dns"
+	DiscoveryEndpointSlices = "endpointslices"
+)
+
 // Config holds every tunable of the router.
 type Config struct {
 	// ListenAddr serves the API, /healthz, /internal/load and /metrics.
 	ListenAddr string
 
 	// Exactly one of Backends (static list) or BackendDNS (headless Service
-	// name with port) must be set.
+	// name with port) must be set, except in endpointslices mode, where
+	// BackendDNS is optional and only a fallback.
 	Backends    []string
 	BackendDNS  string
 	DNSInterval time.Duration
+
+	// DiscoveryMode is "dns" (poll BackendDNS) or "endpointslices" (watch
+	// the EndpointSlices of BackendService in Namespace with client-go).
+	DiscoveryMode   string
+	BackendService  string
+	BackendPortName string
+	Namespace       string
 
 	Policy string
 
@@ -110,6 +125,10 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&backends, "backends", stringEnv("BACKENDS", ""), "comma-separated static backend URLs (env BACKENDS)")
 	fs.StringVar(&c.BackendDNS, "backend-dns", stringEnv("BACKEND_DNS", ""), "host:port of a headless Service to resolve (env BACKEND_DNS)")
 	fs.DurationVar(&c.DNSInterval, "dns-interval", envDur("DNS_REFRESH_INTERVAL", 2*time.Second), "how often to re-resolve BACKEND_DNS (env DNS_REFRESH_INTERVAL)")
+	fs.StringVar(&c.DiscoveryMode, "discovery-mode", stringEnv("DISCOVERY_MODE", DiscoveryDNS), "dns | endpointslices (env DISCOVERY_MODE)")
+	fs.StringVar(&c.BackendService, "backend-service", stringEnv("BACKEND_SERVICE", ""), "headless Service whose EndpointSlices to watch (env BACKEND_SERVICE)")
+	fs.StringVar(&c.BackendPortName, "backend-port-name", stringEnv("BACKEND_PORT_NAME", "http"), "EndpointSlice port name of the backends (env BACKEND_PORT_NAME)")
+	fs.StringVar(&c.Namespace, "namespace", stringEnv("POD_NAMESPACE", ""), "namespace of the backend Service; set it with the downward API (env POD_NAMESPACE)")
 	fs.StringVar(&c.Policy, "policy", stringEnv("ROUTING_POLICY", PolicyLeastOutstanding), "round-robin | least-outstanding | prefix-hash (env ROUTING_POLICY)")
 	fs.IntVar(&c.MaxInflightPerBackend, "max-inflight", envInt("MAX_INFLIGHT_PER_BACKEND", 4), "concurrent requests per backend; match llama-server --parallel (env MAX_INFLIGHT_PER_BACKEND)")
 	fs.IntVar(&c.MaxQueuePerBackend, "max-queue", envInt("MAX_QUEUE_PER_BACKEND", 16), "waiting requests per backend before 429 (env MAX_QUEUE_PER_BACKEND)")
@@ -139,11 +158,30 @@ func Load(args []string) (Config, error) {
 // Validate checks that the configuration is usable.
 func (c Config) Validate() error {
 	var errs []error
-	switch {
-	case len(c.Backends) == 0 && c.BackendDNS == "":
-		errs = append(errs, errors.New("set BACKENDS or BACKEND_DNS"))
-	case len(c.Backends) > 0 && c.BackendDNS != "":
-		errs = append(errs, errors.New("set only one of BACKENDS and BACKEND_DNS"))
+	switch c.DiscoveryMode {
+	case DiscoveryDNS:
+		switch {
+		case len(c.Backends) == 0 && c.BackendDNS == "":
+			errs = append(errs, errors.New("set BACKENDS or BACKEND_DNS"))
+		case len(c.Backends) > 0 && c.BackendDNS != "":
+			errs = append(errs, errors.New("set only one of BACKENDS and BACKEND_DNS"))
+		}
+	case DiscoveryEndpointSlices:
+		// BACKEND_DNS is optional here: it is the fallback.
+		if len(c.Backends) > 0 {
+			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices does not use BACKENDS"))
+		}
+		if c.BackendService == "" {
+			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices needs BACKEND_SERVICE"))
+		}
+		if c.Namespace == "" {
+			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices needs POD_NAMESPACE"))
+		}
+		if c.BackendPortName == "" {
+			errs = append(errs, errors.New("DISCOVERY_MODE=endpointslices needs BACKEND_PORT_NAME"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("unknown DISCOVERY_MODE %q (want dns or endpointslices)", c.DiscoveryMode))
 	}
 	for _, b := range c.Backends {
 		if !strings.HasPrefix(b, "http://") && !strings.HasPrefix(b, "https://") {
