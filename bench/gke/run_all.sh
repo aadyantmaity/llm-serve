@@ -109,7 +109,7 @@ if want policies; then
 fi
 if want failure; then
   log "suite failure"
-  RATE=0.25 REPS=1 bench/gke/run_failure.sh
+  RATE=0.25 REPS=${FAILURE_REPS:-1} bench/gke/run_failure.sh
 fi
 dry || bench/gke/meta.sh SUITES="$SUITES" || true
 if want batching; then
