@@ -15,7 +15,7 @@ The router is the entry point of llm-serve. It receives OpenAI-style completion 
                  |                                                                      |
                  |  discovery (static | DNS every 2s) --> Pool <-- health loop per pod  |
                  +----------------------------------------------------------------------+
-                         ^ polls /internal/load every 2s
+                         ^ polls /internal/load of each router pod every 2s
                        scaler
 ```
 
@@ -113,6 +113,7 @@ The router sends each request to the backend with the lowest load. When loads ar
 - With one point for each backend, the arcs have very different lengths.
 - With v points for each backend, the share of each backend changes by approximately 1/√v. For 100 points, this is ±10%.
 - The router keeps the ring in a cache. It makes a new ring only when the set of candidates changes.
+- The ring depends only on the **set** of backend addresses, not on their order. The router sorts the addresses, and it sorts the points by hash and then by address. Thus two router replicas that found the backends in a different order build the same ring. `TestTwoPoolsLearnInDifferentOrders` examines this with two real pools.
 
 **Hash function.** The router uses SHA-256 and keeps the first 8 bytes. The hash must be the same in all router replicas and after each restart. If not, two router replicas send one session to two pods. Thus, `hash/maphash` is not possible, because it uses a random seed for each process. FNV is fast, but it does not distribute similar inputs (`pod#1`, `pod#2`) well. SHA-256 of 512 bytes takes approximately one microsecond, which is very small compared to inference.
 
@@ -133,7 +134,7 @@ If the home backend is at capacity, the router continues clockwise to the next b
 - **Good when** requests share prefixes. Examples are multi-turn chat, agents that send a long context again, and a long common system prompt.
 - **Bad when** requests share no keys. Then the balance is a little worse than least-outstanding. Also, clients must send a key for short prompts.
 
-**Limit.** The load is the local view of one router replica. With many router replicas, each replica balances only its own requests. The hash ring is the same in all replicas, so stickiness is correct across replicas.
+**Limit.** The load is the local view of one router replica. With many router replicas, each replica balances only its own requests. The hash ring is the same in all replicas, so the home of a key is the same in all replicas. But the bounded-load capacity is also local. Each router compares the load that **it** sent to a backend with the average of **its** loads. Thus a backend can get more than 1.25 times the average of the total load, and two routers can move the same hot key to different second backends. Section 7a gives the details.
 
 ## 4. Queueing model
 
@@ -163,6 +164,8 @@ A request that gets `ErrBackendGone` sent no bytes to the backend. Thus, the rou
 **The race between `Release` and `Close`.** Each queued request has a `waiter` with a channel and an error field. `Release` sets the error to nil and closes the channel: the request now has a slot. `Close` sets the error to `ErrBackendGone` and closes the channel: the request has no slot. Both functions change the waiter under the limiter lock. If the client disconnects at the same time, the request reads the error field. It gives the slot to the next request only if `Release` woke it. A stress test with `-race` runs `Close`, `Open`, `Release` and cancellations at the same time and finds no lost slot.
 
 **Lock order.** The pool changes the health of a backend and opens or closes its limiter in one critical section. Thus, the routing set and the limiter state agree. The lock order is: first the pool lock, then the limiter lock. The limiter never takes the pool lock.
+
+**The limits are for each router.** `MAX_INFLIGHT_PER_BACKEND` and `MAX_QUEUE_PER_BACKEND` limit the requests of **one router** on one backend. With N routers, one backend can get up to N × `MAX_INFLIGHT_PER_BACKEND` requests at the same time. Section 7a gives the effect and the recommended setting.
 
 **Why does the router have a queue?** llama-server has `--parallel` slots and an internal queue with no limit. If the router sent all requests to llama-server, it could not do these things:
 
@@ -266,11 +269,13 @@ If no backend is healthy after `COLD_START_TIMEOUT` (180s), the held request get
 
 | Field | Meaning in this implementation |
 |---|---|
-| `queued` | The number of requests in the per-backend FIFO queues of the router. The sum includes all discovered backends, healthy or not. |
+| `queued` | The number of requests in the per-backend FIFO queues of this router. The sum includes all discovered backends, healthy or not. |
 | `inflight` | The number of requests that have a slot. The router sent these requests to a model server, and they are not complete. This number includes streams that the router copies now. |
 | `waiting_for_backend` | The number of requests in the cold-start hold (zero healthy backends). `queued` and `inflight` do not include them. |
 | `healthy_backends` | The number of backends in the routing set: the last probe was good and the router did not eject the backend. |
 | `total_backends` | The number of backends that discovery returns now, healthy or not. |
+
+All counts are for **this router only**. With several routers, the scaler reads each router and adds `queued`, `inflight` and `waiting_for_backend`. `healthy_backends` and `total_backends` are the view of this router of the shared pods. The scaler uses the maximum of these two fields, not the sum.
 
 These requests are not in the counts:
 
@@ -278,6 +283,34 @@ These requests are not in the counts:
 - Requests that run on a backend that discovery removed. This occurs only during a scale-down, when the numbers become lower anyway.
 
 `GET /healthz` shows the liveness of the router process. It always returns 200. It must not depend on the backends. With zero model servers, the router must stay up to hold requests and to report `waiting_for_backend`.
+
+## 7a. Several router replicas
+
+The GKE overlay runs 2 router replicas. kind and docker compose run 1. Each replica is independent: it has its own discovery, its own health checks, its own queues and its own `/internal/load`. The replicas do not talk to each other.
+
+| Item | Behavior with N routers | Correct? |
+|---|---|---|
+| Discovery and health | Each router finds and probes the pods itself. Each pod gets N probes each second. | Yes. A pod can be healthy in one router a moment before the other. |
+| `prefix-hash` home | The ring is the same in all routers (section 3). A key has the same home in all routers. | Yes, while the routers see the same set of healthy backends. During a change of the set, the routers can disagree for one health interval or one discovery refresh. |
+| Bounded-load capacity | Each router uses its own loads. | Approximate. See below. |
+| Slots and queues | Each router has `MAX_INFLIGHT_PER_BACKEND` slots and `MAX_QUEUE_PER_BACKEND` queue entries for each backend. | Approximate. See below. |
+| 429 | A router returns 429 when **its** queues are full. | Approximate. The total queue capacity is N × the configured value. |
+| `/internal/load` | Each router reports its own requests. The scaler adds the counts of all routers. | Yes. See [scaler.md](scaler.md#several-router-replicas). |
+| Metrics | Each router has its own series. Prometheus scrapes each router pod through `router-headless`. The `instance` label shows the router. | Yes, if queries use `sum()` over the routers. For `router_backend_healthy`, use `max by (backend)`. |
+
+**The per-router limits: a known tradeoff.** With N routers, a backend can get up to N × `MAX_INFLIGHT_PER_BACKEND` requests. With 2 routers and the default of 4, this is 8 requests on a model server with 4 slots. llama-server runs 4 of them and keeps the others in its own queue, which has no limit. The effects:
+
+- The extra requests wait inside llama-server. The router cannot move them to a different backend, and it does not count them as `queued`. Their TTFT includes this wait.
+- The scaler signal stays correct. The scaler adds `inflight` and `queued` of all routers. A request that waits inside llama-server counts as `inflight` in its router. Thus the demand is the same as with one router, and the scaler adds replicas at the same demand.
+- 429 starts later: at N × (`MAX_INFLIGHT_PER_BACKEND` + `MAX_QUEUE_PER_BACKEND`) requests for each backend, not at 1 ×.
+
+We keep the limits for each router and do not divide them by N. The reasons:
+
+- kube-proxy balances **connections**, not requests. A client with keep-alive connections (for example, one gateway or one k6 process) can send most of its requests to one router. With a divided limit, that router uses only 1/N of the slots of each pod, and it returns 429 while slots are free.
+- N changes during a rolling update of the router (a surge pod), and when a router stops. A divided limit is then wrong.
+- The scaler, which decides the capacity, already sees the full demand.
+
+**Recommended setting.** Keep `MAX_INFLIGHT_PER_BACKEND` equal to `--parallel` (4). If a strict limit of 4 requests on each pod is more important than the use of all slots, set `MAX_INFLIGHT_PER_BACKEND` to `--parallel / N` (2 for 2 routers) and `MAX_QUEUE_PER_BACKEND` to 16 / N in the router manifest. Then examine the 429 rate. We did not measure either setting with 2 routers on GKE.
 
 ## 8. Metrics
 
@@ -312,6 +345,8 @@ Each bucket is approximately two times the previous bucket. Thus, the relative e
 **Private registry.** The server owns the registry for its metrics. It does not use the global registry. Thus, tests can make many routers without "duplicate registration" panics.
 
 The `backend` label contains pod addresses. The number of values is equal to the number of pods, which is small.
+
+The router does not add a label for its own name. Prometheus adds the `instance` label (the pod IP and port) when it scrapes each router pod (section 7a).
 
 ## 9. Configuration
 
@@ -384,7 +419,7 @@ With `ReverseProxy`, this logic goes into a transport, a body wrapper and `Modif
 
 | Level | What the tests examine |
 |---|---|
-| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation, `Close` and `Open`, and stress tests of cancel against grant and of `Close` against `Release`. Ejection and removal wake the queued requests. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
+| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation, `Close` and `Open`, and stress tests of cancel against grant and of `Close` against `Release`. Ejection and removal wake the queued requests. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. The same home for each key when the candidates come in a different order, and when two pools find the backends in a different order. Routing-key extraction. |
 | Proxy tests (`httptest` backends) | No buffering: the backend makes one event at a time, and the test reads each event before it lets the backend make the next. Cancellation gets to the backend. Retries on 503 and on connection refused, with the same body. No retry on 400. No retry after the stream starts. 429 with `Retry-After`. The move to a different backend when a queue is full. Cold-start hold and timeout. `/internal/load` values. A backend that hangs: the first-byte timeout and the request timeout, then a retry on a different backend. A stream that stops after 2 tokens: abort after the stream-idle timeout, with no retry. Queued requests on an ejected backend: they complete on a different backend, or wait in the cold-start hold until a new backend appears. |
 | Integration test (`router/integration`) | The real router handler and three `fakellm` backends. Concurrent streams. A backend that stops during the run. A backend that hangs under load (it accepts requests, sends nothing and still passes `/health`): all 24 streams complete, and no slot is lost. Queue overflow. A hold during scale from zero. Client cancellation. |
 
