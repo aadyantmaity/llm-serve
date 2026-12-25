@@ -27,6 +27,36 @@ func TestLoadConfigDefaults(t *testing.T) {
 		c.RouterLoadURL != "http://router.llm-serve.svc.cluster.local:8000/internal/load" {
 		t.Errorf("defaults = %+v", c)
 	}
+	// Single-URL mode is the default, for compose and old deployments.
+	if c.RouterService != "" || c.RouterPortName != "http" {
+		t.Errorf("router mode defaults = %q, %q; want single-URL mode", c.RouterService, c.RouterPortName)
+	}
+}
+
+func TestLoadConfigRouterModes(t *testing.T) {
+	c, err := loadConfig(env(map[string]string{"ROUTER_LOAD_URL": "http://localhost:8000/internal/load"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RouterService != "" || c.RouterLoadURL != "http://localhost:8000/internal/load" {
+		t.Errorf("single-URL mode: %+v", c)
+	}
+
+	c, err = loadConfig(env(map[string]string{"ROUTER_SERVICE": "router-headless", "ROUTER_PORT_NAME": "web"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RouterService != "router-headless" || c.RouterPortName != "web" {
+		t.Errorf("multi-router mode: %+v", c)
+	}
+
+	_, err = loadConfig(env(map[string]string{
+		"ROUTER_SERVICE":  "router-headless",
+		"ROUTER_LOAD_URL": "http://router:8000/internal/load",
+	}))
+	if err == nil {
+		t.Error("ROUTER_SERVICE and ROUTER_LOAD_URL together: want an error")
+	}
 }
 
 func TestLoadConfigOverrides(t *testing.T) {

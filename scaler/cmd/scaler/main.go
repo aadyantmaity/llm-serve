@@ -68,8 +68,25 @@ func run() error {
 	srvErr := make(chan error, 1)
 	go func() { srvErr <- srv.ListenAndServe() }()
 
-	log.Info("scaler starting",
-		"router_load_url", cfg.RouterLoadURL,
+	// The load source: one URL, or every router replica of a Service.
+	var src controller.LoadSource
+	var source []any
+	if cfg.RouterService != "" {
+		lister := kube.NewRouterLister(clientset, cfg.Namespace, cfg.RouterService, cfg.RouterPortName)
+		// Fail fast for the same reason as above: a missing "list
+		// endpointslices" permission must be a clear crash, not a scaler
+		// that holds forever with no_data.
+		if _, err := lister.Routers(ctx); err != nil {
+			return err
+		}
+		src = load.NewMultiPoller(lister, "/internal/load", cfg.PollTimeout, log)
+		source = []any{"router_service", cfg.Namespace + "/" + cfg.RouterService, "router_port_name", cfg.RouterPortName}
+	} else {
+		src = load.NewPoller(cfg.RouterLoadURL, cfg.PollTimeout)
+		source = []any{"router_load_url", cfg.RouterLoadURL}
+	}
+
+	log.Info("scaler starting", append(source,
 		"deployment", cfg.Namespace+"/"+cfg.Deployment,
 		"poll_interval", cfg.PollInterval.String(),
 		"min_replicas", cfg.Policy.MinReplicas,
@@ -81,10 +98,9 @@ func run() error {
 		"idle_to_zero", cfg.Policy.IdleToZero.String(),
 		"startup_grace", cfg.Policy.StartupGrace.String(),
 		"metrics_addr", cfg.MetricsAddr,
-	)
+	)...)
 
-	poller := load.NewPoller(cfg.RouterLoadURL, cfg.PollTimeout)
-	ctrl := controller.New(cfg.Policy, poller, actuator, log, metrics)
+	ctrl := controller.New(cfg.Policy, src, actuator, log, metrics)
 
 	loopDone := make(chan struct{})
 	go func() {
