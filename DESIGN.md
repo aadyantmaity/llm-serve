@@ -896,7 +896,7 @@ The cost: with 2 routers, some requests can wait inside llama-server, where the 
 - The `list` permission on EndpointSlices cannot use `resourceNames`. The scaler can read the slices of all Services in `llm-serve` (pod IPs and ports only).
 - A router rollout or a router that does not answer delays scale-down by at least one cooldown.
 - The router has no `preStop` delay. On SIGTERM, it stops accepting connections at once, and kube-proxy can still send a new connection to it for a short time. With 2 routers, the client can retry on the other router.
-- The GKE benchmark scripts read `/internal/load` and `/metrics` through `kubectl port-forward svc/router`, which connects to one router pod. With 2 routers, these values show one router only. Run the benchmarks with 1 router, or change the scripts to read each pod.
+- The GKE benchmark scripts read `/internal/load` and `/metrics` of each router pod through the API server proxy (`bench/gke/routers.py`). A port-forward to `svc/router` connects to one router pod only. The scripts sum the counts. For `healthy_backends` and `total_backends`, they use the minimum, so "N healthy" means that every router sees N. The GKE results from before this change used 1 router.
 - Nothing in this section is measured on GKE yet.
 
 ## 6. Failure modes

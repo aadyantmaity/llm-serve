@@ -129,6 +129,18 @@ The histogram quantiles are not exact. The buckets double in size (250 ms, 500 m
 | **CPU only, fixed threads** | llama-server runs with `-ngl 0` (no Metal offload) and fixed `--threads`. The deployed image is CPU only, so these numbers have the correct shape. The total number of llama.cpp threads stays below the number of cores, so k6 and the router have free cores. |
 | **Throughput** | `served_req_per_s` is the number of successful requests divided by the k6 run time. The run time includes the drain of the requests in progress at the end. Thus this value is a little lower than the offered rate, also without overload. A point is overloaded when its served rate is clearly lower than its offered rate, or when it has dropped iterations. |
 
+### Several routers (GKE)
+
+GKE runs 2 router replicas. A port-forward to `svc/router` connects to one router pod only. Thus the GKE runners do not read the router through a port-forward. `bench/gke/routers.py` reads `/internal/load` and `/metrics` of each router pod through the API server proxy.
+
+| Value | How the runners combine the routers |
+|---|---|
+| `queued`, `inflight`, `waiting_for_backend` | The sum. Each request is in exactly one router. |
+| `healthy_backends`, `total_backends` | The minimum. "N healthy" means that every router sees N. An ejection shows at the first router that ejects. |
+| Counters and histograms in `/metrics` | The sum. `promstats` adds the series of all routers. |
+
+If one router does not answer, the sample is empty. A partial sum would look like a drop in load. The GKE results from before this change used 1 router.
+
 ### Machine limits
 
 The M4 has 4 performance cores and 6 efficiency cores. macOS does not let a process select its cores. llama.cpp threads wait for each other after each matrix operation. If one thread runs on an efficiency core, all threads of that server become slower. The `results/README.md` file states the thread settings of each suite and this limit.
