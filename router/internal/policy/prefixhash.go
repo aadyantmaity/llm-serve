@@ -118,11 +118,17 @@ func (p *PrefixHash) Pick(candidates []*backend.Backend, key string) *backend.Ba
 // the cached ring only when the set changed. Points hold addresses rather
 // than *Backend so a cached ring stays valid when a backend object is
 // replaced by a new one with the same address.
+//
+// The ring depends only on the SET of addresses, never on their order:
+// the addresses are sorted, and the points are sorted by (hash, addr).
+// So every router replica builds the same ring, whatever order its
+// discovery found the backends in, and sends a key to the same home.
 func (p *PrefixHash) ring(candidates []*backend.Backend) []point {
 	addrs := make([]string, len(candidates))
 	for i, b := range candidates {
 		addrs[i] = b.Addr
 	}
+	slices.Sort(addrs)
 	key := strings.Join(addrs, ",")
 
 	p.mu.Lock()
