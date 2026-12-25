@@ -4,7 +4,7 @@ The scaler is a small Go program in `scaler/`. Its module is `github.com/aadyant
 
 Each 2 seconds, the scaler does these steps:
 
-1. It reads the load of the router from `GET /internal/load`.
+1. It reads the load from `GET /internal/load` of each router replica, and adds the counts (see [Several router replicas](#several-router-replicas)).
 2. It calculates the number of `llama-server` replicas that are necessary.
 3. It sets `spec.replicas` of the `llama-server` Deployment through the scale subresource.
 
@@ -13,16 +13,20 @@ The scaler can decrease the replicas to zero. It can also increase them from zer
 ```
              GET /internal/load             GetScale / UpdateScale
   router  <----------------------  scaler  ----------------------->  API server
-  (:8000)   {"queued", "inflight",  (:9090      deployments/scale      (llama-server
-             "waiting_for_backend",  /metrics)                          Deployment)
-             "healthy_backends"}
+  pod 1     {"queued", "inflight",  (:9090      deployments/scale      (llama-server
+  router  <-  "waiting_for_backend", /metrics)                          Deployment)
+  pod 2       "healthy_backends"}      |
+  (:8000)                              |  list endpointslices
+                                       +----------------------->  API server
+                                          (router-headless)
 ```
 
 ## Terms
 
 | Term | Meaning |
 |---|---|
-| demand | `queued + inflight + waiting_for_backend`, from the router |
+| demand | `queued + inflight + waiting_for_backend`, added over all routers that answered |
+| partial sample | A sample in which some routers did not answer. Its demand is a lower bound. |
 | target | `TARGET_PER_REPLICA`: the demand that one replica must carry |
 | scale-up | an increase of `spec.replicas` |
 | scale-down | a decrease of `spec.replicas` |
@@ -36,11 +40,11 @@ The scaler can decrease the replicas to zero. It can also increase them from zer
 | Package | Function | I/O |
 |---|---|---|
 | `internal/policy` | `Decide()`: the full algorithm, as a pure function | none, and no clock |
-| `internal/load` | HTTP poller for `/internal/load` | HTTP |
-| `internal/kube` | read and write the replicas through `deployments/scale`; make the clientset | Kubernetes API |
+| `internal/load` | HTTP poller for `/internal/load`: one URL (`Poller`), or all routers and their sum (`MultiPoller`, `Sum`) | HTTP |
+| `internal/kube` | read and write the replicas through `deployments/scale`; list the router pods from EndpointSlices (`RouterLister`); make the clientset | Kubernetes API |
 | `internal/controller` | the loop: read replicas, poll, decide, apply; sample history; metrics; logs | through interfaces |
 | `cmd/scaler` | env configuration, wiring, `/metrics`, signals | |
-| `cmd/fakeload` | test helper: an `/internal/load` endpoint with values that you set | |
+| `cmd/fakeload` | test helper: an `/internal/load` endpoint with values that you set. A list of addresses gives one fake router for each address. | |
 | `e2e/kind.sh` | end-to-end test in kind | |
 
 The decision is the most important part. Thus, it is a separate pure function.
@@ -68,7 +72,7 @@ Thus, "demand per replica above 4" means "requests wait in a queue". At that poi
 For this reason, the default of `TARGET_PER_REPLICA` is the slot count.
 
 The router is the correct place for this measurement.
-The router sees each request. This includes the requests that it keeps because no backend exists (`waiting_for_backend`).
+The router sees each request. With several routers, each router sees its own requests, and the scaler adds them. This includes the requests that it keeps because no backend exists (`waiting_for_backend`).
 A metric from a pod cannot show these requests.
 
 ## The algorithm
@@ -85,8 +89,9 @@ Each result has a `reason` string. The scaler writes the reason to the log and c
 | 4 | Demand > target × replicas in **all** samples of the last `SCALE_UP_WINDOW`, and the window started after the last scale-up | `ceil(minimum demand in window / target)`, with a maximum of `+MAX_SCALE_UP_STEP` and `MAX_REPLICAS` | `high_load` |
 | 4b | Rule 4 applies, but some replicas are not healthy and the last scale-up was less than `STARTUP_GRACE` ago | hold | `pods_starting` |
 | 4c | Rule 4 applies, but the spec is already `MAX_REPLICAS` | hold | `at_max` |
-| 5 | `MIN_REPLICAS` is 0 and demand was 0 for all of `IDLE_TO_ZERO` | 0 | `idle_to_zero` |
-| 6 | Demand ≤ target × (replicas − 1) for all of `SCALE_DOWN_COOLDOWN`, no scale event in that time, and replicas > max(MIN, 1) | replicas − 1 | `low_load` |
+| 4d | Rule 4 does not apply, and the latest sample is partial (some routers did not answer) | hold | `partial_data` |
+| 5 | `MIN_REPLICAS` is 0 and demand was 0 for all of `IDLE_TO_ZERO`, with no partial sample | 0 | `idle_to_zero` |
+| 6 | Demand ≤ target × (replicas − 1) for all of `SCALE_DOWN_COOLDOWN` with no partial sample, no scale event in that time, and replicas > max(MIN, 1) | replicas − 1 | `low_load` |
 | 7 | No other rule applies | hold | `steady` |
 
 A rule that examines a window also requires a sample history that is as long as the window.
@@ -97,9 +102,11 @@ Thus, it must not think that the last 60 seconds were idle.
 
 | Env var | Default | Reason |
 |---|---|---|
-| `ROUTER_LOAD_URL` | `http://router.llm-serve.svc.cluster.local:8000/internal/load` | The contract gives this value. |
+| `ROUTER_SERVICE` | not set | The headless Service of the routers (`router-headless` in `deploy/base`). When it is set, the scaler polls each router pod of this Service in `NAMESPACE` (multi-router mode). |
+| `ROUTER_PORT_NAME` | `http` | The name of the Service port that serves `/internal/load`. Only for the multi-router mode. |
+| `ROUTER_LOAD_URL` | `http://router.llm-serve.svc.cluster.local:8000/internal/load` | The single-URL mode, when `ROUTER_SERVICE` is not set. For docker compose, the kind e2e test and local runs. If you set both variables, the scaler stops with an error. |
 | `POLL_INTERVAL` | `2s` | It is the same as the DNS refresh of the router. It is fast enough for a cold start. |
-| `POLL_TIMEOUT` | `1s` | It must be less than the interval. Thus, a router that does not answer costs only one tick. |
+| `POLL_TIMEOUT` | `1s` | It must be less than the interval. Thus, a router that does not answer costs only one tick. The scaler polls all routers at the same time, so the timeout applies once for each tick, not once for each router. |
 | `MIN_REPLICAS` | `0` | Scale-to-zero is the default, because an idle model replica costs money. |
 | `MAX_REPLICAS` | `4` | This is the cost limit for a small CPU node pool. |
 | `TARGET_PER_REPLICA` | `4` | This is the number of `--parallel` slots in llama-server. |
@@ -214,6 +221,69 @@ Less capacity during an incident makes the incident worse.
 The cost: after an outage, a scale-up also needs a full new window (10 seconds).
 Scale from zero still works on the first good sample.
 
+With several routers, the rule is the same when **no** router answers. The rule for **some** routers that do not answer is in [Several router replicas](#several-router-replicas).
+
+## Several router replicas
+
+The router can run more than one replica (2 in the GKE overlay).
+Each router keeps its queues and its in-flight counts in memory. It knows only its own requests.
+Thus one `GET` through the `router` Service would go to one random router and see only part of the demand.
+
+### Find the routers
+
+`deploy/base/router-headless.yaml` is a headless Service with the same selector as the `router` Service.
+With `ROUTER_SERVICE=router-headless`, the scaler does these steps at each tick:
+
+1. It lists the EndpointSlices of `router-headless` in `NAMESPACE` (label `kubernetes.io/service-name`).
+2. It makes one URL for each endpoint: `http://<first address>:<port named ROUTER_PORT_NAME>/internal/load`. It removes duplicates. One pod can be in two slices for a short time.
+3. It sends a `GET` to all routers at the same time. Each `GET` has the `POLL_TIMEOUT`.
+4. It adds the answers (`load.Sum`).
+
+| Field | How the scaler combines it | Reason |
+|---|---|---|
+| `queued`, `inflight`, `waiting_for_backend` | sum | Each request is in exactly one router. |
+| `healthy_backends`, `total_backends` | maximum | All routers see the same `llama-server` pods. A sum would count each pod once for each router. A router that started a moment ago has not probed all pods yet, so the maximum is the best view. |
+
+The scaler uses **all** endpoints in the slices, also the endpoints that are not ready.
+This includes a router that starts, and a router that terminates and completes its streams.
+Such a router can hold requests that use model server slots.
+If it does not answer, the data is partial (see below). It does not disappear from the count without a sign.
+
+The scaler lists the slices at each tick. It does not keep a watch. The reasons:
+
+- One small list each 2 seconds is a very small load on the API server.
+- The Role needs only `list`. It does not need `watch`.
+- The list is never older than the tick. A watch cache can be late, and that adds one more case to examine.
+
+If the list fails, or if it contains no router, the result is "no data" (rule 1). The history is deleted, as for a failed poll.
+A slice that does not have the named port is an error, not "zero routers".
+At startup, the scaler lists the routers one time. If it cannot (for example, the Role is missing), it stops with the error.
+
+### The rule for a router that does not answer
+
+| Routers that answer | Result | Decision |
+|---|---|---|
+| All | A complete sample: the sum | All rules apply. |
+| Some, not all | A **partial** sample: the sum of the answers, with `partial=true` | Scale-up (rule 4) and cold start (rule 3) can use it. Scale-down (rule 6) and scale to zero (rule 5) cannot. If no scale-up applies, the scaler holds with `partial_data`. |
+| None (or the list fails, or it is empty) | No sample. The history is deleted. | `no_data`, as for one router. |
+
+The reason: a partial sample is a **lower bound** of the real demand. The missing router can hold any number of requests.
+
+- A lower bound is safe for a scale-up. The real demand is at least this high. The scale-up is sized with the minimum demand in the window, as always.
+- A lower bound is not safe for a scale-down. The missing router can have many requests in flight.
+
+A partial sample stays in the history. Rules 5 and 6 refuse each window that contains a partial sample.
+Thus, after the missing router answers again, a scale-down needs a full window (`SCALE_DOWN_COOLDOWN`) of complete samples.
+This is the same rule as "windows have no gaps" above, but the scale-up path continues to work.
+
+**A router rollout.** During a rolling update of the router, the old router stops accepting connections on SIGTERM. It completes its streams for a maximum of `SHUTDOWN_TIMEOUT` (30 s).
+The scaler then gets partial data until the pod leaves the EndpointSlice. Thus a router rollout delays a scale-down. It cannot cause one.
+The streams on the old router are not in the count during this time. This can only delay a scale-up, because the sum is lower than the real demand.
+
+**A router that never answers** (for example, a crash loop) blocks scale-down and scale to zero until it answers or until it leaves the Service.
+This is the safe direction, and it is visible: `scaler_routers_missing` is above 0, and `scaler_decisions_total{reason="partial_data"}` increases.
+Alert on `scaler_routers_missing > 0` for some minutes.
+
 ## Kubernetes: the scale subresource
 
 The actuator uses `GetScale` and `UpdateScale` on `deployments/scale`. It does not update the Deployment object. The reasons:
@@ -245,11 +315,13 @@ If that is not available, it uses a kubeconfig (`KUBECONFIG` or `~/.kube/config`
 |---|---|---|---|
 | `apps` | `deployments/scale` | `llama-server` | `get`, `update` |
 | `apps` | `deployments` | `llama-server` | `get` |
+| `discovery.k8s.io` | `endpointslices` | (all) | `list` |
 
 - It is a **Role**, not a ClusterRole. It gives no permissions outside the namespace.
 - **`resourceNames`** names only the `llama-server` Deployment. The scaler cannot scale the router or itself.
 - Only the **scale subresource** is writable. A compromised scaler cannot change the image, add a container, or mount a secret.
-- There is no list, watch, create or delete permission. There is no access to pods or secrets.
+- `list` on `endpointslices` is for the multi-router mode. RBAC cannot limit `list` with `resourceNames`, and the slice names are generated. Thus the scaler can read the slices of all Services in `llm-serve`. A slice contains only pod IPs, ports and conditions. There is no `get` and no `watch`, because the scaler lists at each tick.
+- There is no watch, create or delete permission. There is no access to pods or secrets.
 
 The kind test does a real check with `kubectl auth can-i --as system:serviceaccount:llm-serve:scaler`:
 
@@ -261,6 +333,9 @@ The kind test does a real check with `kubectl auth can-i --as system:serviceacco
 | list pods | no |
 | get secrets | no |
 | update `llama-server/scale` in `default` | no |
+| list `endpointslices` | yes |
+| watch or update `endpointslices` | no |
+| list `endpointslices` in `default` | no |
 
 Then the test runs the scaler with a token for that ServiceAccount. This shows that the Role gives sufficient permissions.
 
@@ -278,10 +353,13 @@ Metrics on `:9090/metrics`:
 |---|---|---|
 | `scaler_desired_replicas` | gauge | the result of the last decision |
 | `scaler_current_replicas` | gauge | `spec.replicas` at the last tick |
-| `scaler_observed_demand` | gauge | queued + inflight + waiting at the last poll |
+| `scaler_observed_demand` | gauge | queued + inflight + waiting at the last poll (the sum over the routers that answered) |
+| `scaler_routers_answered` | gauge | routers that answered at the last poll (1 in the single-URL mode) |
+| `scaler_routers_missing` | gauge | routers in the EndpointSlices that did not answer at the last poll with data |
+| `scaler_partial_polls_total` | counter | polls with partial data (some routers did not answer) |
 | `scaler_decisions_total{reason}` | counter | one for each tick |
 | `scaler_scale_events_total{direction}` | counter | successful changes, `up` or `down` |
-| `scaler_poll_errors_total` | counter | failed polls of the router |
+| `scaler_poll_errors_total` | counter | failed polls: no router answered, or the router list failed |
 | `scaler_kube_api_errors_total` | counter | failed reads or writes of the scale subresource |
 | `scaler_last_cold_start_timestamp_seconds` | gauge | Unix time of the last 0 → 1 |
 
@@ -292,7 +370,9 @@ Metrics on `:9090/metrics`:
 
 | Failure | Result | Why this is acceptable |
 |---|---|---|
-| The router is down or slow, or sends incorrect JSON | `no_data`. The history is deleted. The replicas do not change. `scaler_poll_errors_total` increases. | The scaler never decreases replicas without data. When the router is down, no requests get to the model servers. |
+| The router is down or slow, or sends incorrect JSON (all routers) | `no_data`. The history is deleted. The replicas do not change. `scaler_poll_errors_total` increases. | The scaler never decreases replicas without data. When the router is down, no requests get to the model servers. |
+| One router of several does not answer | Partial samples. Scale-up continues on the sum of the other routers. No scale-down and no scale to zero. `scaler_routers_missing` is above 0. | The missing router can hold requests. A lower bound of the demand can add capacity, but it must not remove capacity. |
+| The scaler cannot list the EndpointSlices | `no_data`, as for a failed poll. At startup: the scaler stops with the error. | The scaler cannot know which routers exist. |
 | The API server fails on a read | The scaler skips the tick, because it does not know the current count. It keeps the history. | A decision needs the current count. The next tick tries again. |
 | The API server fails on a write, or returns a Conflict | The scaler writes a log and counts the error. It does not update the time of the last scale event. | The next tick reads the state again and makes a new decision. |
 | The scaler stops unexpectedly or starts again | The Deployment keeps its replica count. The new process starts with an empty history. It does not change the replicas (except 0 → 1) until each window is full again. | The cluster continues to serve at the last size. A crash cannot cause a scale-down. The cost: scale-to-zero waits 5 more minutes. |
@@ -340,10 +420,10 @@ For this project, one replica is sufficient. The Deployment starts it again if i
 | Package | Tests |
 |---|---|
 | `internal/policy` | A table test with one case for each rule and edge case. Plus `TestNoFlapping`. Coverage is 98%. |
-| `internal/load` | An `httptest` server: good JSON, unknown fields, status other than 200, incorrect JSON, negative values, timeout, connection refused. |
-| `internal/kube` | `k8s.io/client-go/kubernetes/fake` (see the note below). |
+| `internal/load` | An `httptest` server: good JSON, unknown fields, status other than 200, incorrect JSON, negative values, timeout, connection refused. `MultiPoller`: the sum of 3 routers, a partial answer (one router refused, one router 500), no data (list error, empty list, no answer), the polls run at the same time. `Sum`: sums and maximums. |
+| `internal/kube` | `k8s.io/client-go/kubernetes/fake` (see the note below). `RouterLister`: two slices of one Service with a duplicate pod and a not-ready pod, slices of other Services, IPv6, no slices, a wrong port name, an API error, and only `list` calls. |
 | `internal/controller` | A fake load source, a fake target and a fake clock (see the list below). |
-| `cmd/scaler` | Configuration defaults, overrides and validation errors. |
+| `cmd/scaler` | Configuration defaults, overrides and validation errors. The two router modes, and the error when both are set. |
 
 The `internal/policy` table includes these cases:
 
@@ -363,6 +443,7 @@ The `internal/policy` table includes these cases:
 - the cooldown after a scale-up and after a scale-down
 - the rule for the last replica
 - `MIN_REPLICAS`
+- partial data: scale-up and cold start continue; no scale-down and no scale to zero; one partial sample in the window blocks a scale-down; a partial sample older than the window does not
 
 Note on `internal/kube`: the object tracker of the fake clientset cannot change a Deployment into a `Scale`.
 Thus, the test adds reactors that do the same work as the API server.
@@ -381,10 +462,20 @@ The `internal/controller` tests include these items:
 - read errors and write errors of the API
 - the history has a size limit
 - `Run` stops when the context is cancelled
+- `TestSeveralRouters`: the real `RouterLister` (fake clientset with EndpointSlices), the real `MultiPoller` and the policy, with 3 HTTP fake routers:
+  - Each router has a demand of 3. One router alone does not cause a scale-up. The sum (9) gives 3 replicas.
+  - One router stops answering, and a different router gets 20 requests. The scaler scales up to the maximum.
+  - The load stops, and the router stays silent for 6 minutes. The replicas do not decrease (`partial_data`).
+  - The router answers again. The first scale-down comes after a full cooldown of complete data.
+  - All routers stop answering. The result is `no_data`, and the history is deleted.
 
 `go vet ./...` and `go test -race ./...` pass.
 
 ### End-to-end test in kind
+
+`scaler/e2e/kind.sh` uses the single-URL mode. The scaler runs on the host and polls `cmd/fakeload` on `127.0.0.1`.
+The EndpointSlice API does not accept loopback addresses, so the multi-router mode cannot point at the host in this test.
+`TestSeveralRouters` covers the multi-router path. The kind test checks the RBAC for `endpointslices` with `auth can-i`.
 
 `scaler/e2e/kind.sh` does these steps:
 
