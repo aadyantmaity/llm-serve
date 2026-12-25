@@ -13,7 +13,7 @@ The router is the entry point of llm-serve. It receives OpenAI-style completion 
   (SSE back) <-- |   |                                (Limiter)           (stream copy) | ----> llama-server pod B
                  |   +-- /metrics, /internal/load, /healthz                             |
                  |                                                                      |
-                 |  discovery (static | DNS every 2s) --> Pool <-- health loop per pod  |
+                 |  discovery (static|DNS|EndpointSlices) --> Pool <-- health per pod   |
                  +----------------------------------------------------------------------+
                          ^ polls /internal/load every 2s
                        scaler
@@ -22,7 +22,7 @@ The router is the entry point of llm-serve. It receives OpenAI-style completion 
 | Package | Function |
 |---|---|
 | `internal/config` | Reads the settings from environment variables. Flags override them. |
-| `internal/discovery` | Finds the backend addresses. It uses a static `BACKENDS` list or the A records of a headless Service (`BACKEND_DNS`). |
+| `internal/discovery` | Finds the backend addresses. It uses a static `BACKENDS` list, the A records of a headless Service (`BACKEND_DNS`) or a watch on the EndpointSlices of that Service (`DISCOVERY_MODE=endpointslices`). |
 | `internal/backend` | `Backend` is one pod. `Limiter` is its slots and its FIFO queue. `Pool` is the set of backends and their health. |
 | `internal/policy` | Selects a backend: `round-robin`, `least-outstanding` or `prefix-hash`. |
 | `internal/proxy` | The HTTP handlers: request lifecycle, forwarding, retries, cold start and `/internal/load`. |
@@ -227,13 +227,25 @@ The metric `router_backend_timeouts_total{kind}` counts the timeouts. The kinds 
 
 **Discovery** sends the full address list each time the list changes. The pool makes its set equal to the list. Backends that stay in the list keep their queue and their health state.
 
+The router needs the pod list. Per-pod queues, per-pod health and hashing to one pod are not possible behind one kube-proxy IP. Thus the backends are the pods of a headless Service (`clusterIP: None`). There are three sources. All three call the same `Pool.Update`. Thus health checks, ejection and the queue moves do not change with the source.
+
 - `BACKENDS`: a static list, for docker compose and tests.
-- `BACKEND_DNS`: the router resolves a headless Service each 2s.
-  - A headless Service (`clusterIP: None`) returns one A record for each ready pod. A normal Service returns one virtual IP.
-  - The router needs the pod list. Per-pod queues, per-pod health and hashing to one pod are not possible behind one kube-proxy IP.
-  - DNS polling is simpler than a client-go watch on EndpointSlices, and it needs no RBAC. 2s is short compared to the model load time.
+- `DISCOVERY_MODE=dns` (the default) with `BACKEND_DNS`: the router resolves the headless Service each 2s.
+  - A headless Service returns one A record for each ready pod. A normal Service returns one virtual IP.
+  - DNS polling needs no RBAC and no client-go.
   - "No such host" means zero ready pods (scale to zero). Then the list becomes empty.
   - For all other DNS errors, the router keeps the last list. A DNS error gives no information about the pods.
+  - DNS caches add delay. On GKE, NodeLocal DNSCache keeps an answer for up to 30s. In the GKE failure test, a replacement pod was Ready approximately 4s after the kill. But it joined the router only 27 to 32s after the kill (`results/gke/README.md`).
+- `DISCOVERY_MODE=endpointslices` with `BACKEND_SERVICE`, `POD_NAMESPACE` and `BACKEND_PORT_NAME`: the router watches the EndpointSlices of the headless Service with a client-go informer. Kubernetes uses this mode (`deploy/base/router.yaml`).
+  - The informer lists and watches only the router namespace, with the label selector `kubernetes.io/service-name=<BACKEND_SERVICE>`.
+  - On each add, update or delete of a slice, the router makes the full list again from the informer cache. When the list changes, it calls `Pool.Update`.
+  - An endpoint is a backend only when `conditions.ready` is true or not set. The API docs say: interpret a nil `ready` as ready.
+  - A terminating endpoint is never a backend, also when `ready` is true. (`ready` is true on a terminating pod only when the Service has `publishNotReadyAddresses`.)
+  - The port is the slice port with the name `BACKEND_PORT_NAME` (`http`). A slice without that port gives no backends.
+  - The router merges all slices of the Service. A Service can have more than one slice.
+  - The router uses the first address of each endpoint. It skips FQDN slices.
+  - **Fallback to DNS.** If `BACKEND_DNS` is also set, the router uses DNS polling in two cases. First: at startup, the router is not in a cluster (no in-cluster config). Second: the first list does not succeed in 30s, for example because a RBAC rule is missing. Without `BACKEND_DNS`, the router waits for the watch.
+  - The router needs RBAC: `get`, `list` and `watch` on `discovery.k8s.io` `endpointslices`, in its namespace only (`deploy/base/router-rbac.yaml`).
 
 **Health checks.** One goroutine for each backend sends `GET /health` each `HEALTH_CHECK_INTERVAL` (1s). The timeout is `HEALTH_CHECK_TIMEOUT` (1s).
 
@@ -321,8 +333,12 @@ The router reads environment variables. Flags override them (see `router -h`).
 |---|---|---|---|
 | `LISTEN_ADDR` | `-listen` | `:8000` | The address for the API, `/metrics`, `/healthz` and `/internal/load`. |
 | `BACKENDS` | `-backends` | | A static list: `http://a:8080,http://b:8080`. |
-| `BACKEND_DNS` | `-backend-dns` | | The `host:port` of a headless Service. Set only one of `BACKENDS` and `BACKEND_DNS`. |
+| `BACKEND_DNS` | `-backend-dns` | | The `host:port` of a headless Service. Set only one of `BACKENDS` and `BACKEND_DNS`. In `endpointslices` mode, it is optional and it is the fallback. |
 | `DNS_REFRESH_INTERVAL` | `-dns-interval` | `2s` | |
+| `DISCOVERY_MODE` | `-discovery-mode` | `dns` | `dns` or `endpointslices`. It applies only when `BACKENDS` is not set. |
+| `BACKEND_SERVICE` | `-backend-service` | | The headless Service of the backends. `endpointslices` mode needs it. |
+| `BACKEND_PORT_NAME` | `-backend-port-name` | `http` | The name of the Service port. An empty name (flag only) selects an unnamed port. |
+| `POD_NAMESPACE` | `-namespace` | | The namespace of the Service. `endpointslices` mode needs it. Set it with the downward API (`metadata.namespace`). |
 | `ROUTING_POLICY` | `-policy` | `least-outstanding` | `round-robin`, `least-outstanding` or `prefix-hash`. |
 | `MAX_INFLIGHT_PER_BACKEND` | `-max-inflight` | `4` | Make it equal to `--parallel` of llama-server. |
 | `MAX_QUEUE_PER_BACKEND` | `-max-queue` | `16` | |
@@ -376,7 +392,11 @@ Durations use Go syntax (`500ms`, `3m`). If a value is incorrect, the router sto
 
 With `ReverseProxy`, this logic goes into a transport, a body wrapper and `ModifyResponse`. Our forward loop has approximately 80 lines, and the point of no return (`WriteHeader`) is one line.
 
-**A client-go watch on EndpointSlices.** A watch gives faster updates and readiness data. But it needs RBAC, a client-go dependency and more code. The DNS of a headless Service contains only ready pods, and 2s is sufficiently fast.
+**DNS polling only (the first design).** DNS polling needs no RBAC, no client-go and less code. The DNS of a headless Service contains only ready pods. We expected that a 2s poll is sufficiently fast. On GKE, NodeLocal DNSCache made the answers up to 30s old. Thus Kubernetes now uses the EndpointSlice watch. DNS stays the default for other setups, and it is the fallback. The cost of the watch: a RBAC Role, a large dependency (client-go) and a larger router binary.
+
+**The Endpoints API (core/v1) in place of EndpointSlices.** The Endpoints API is deprecated. EndpointSlices also give the `terminating` condition.
+
+**A watch on Pods.** The router must then apply the Service selector and read the pod readiness itself. The EndpointSlice controller does this work already.
 
 **Shared state between router replicas (for example, in Redis).** Shared state gives a global view of the load for least-outstanding and bounded loads. But it adds a dependency and a network call for each request. A local view is sufficient: each replica balances its own share, and the hash ring is the same in all replicas.
 
@@ -384,7 +404,7 @@ With `ReverseProxy`, this logic goes into a transport, a body wrapper and `Modif
 
 | Level | What the tests examine |
 |---|---|
-| Unit tests | Config parsing. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). Health changes and passive ejection. The limiter: limits, FIFO order, cancellation, `Close` and `Open`, and stress tests of cancel against grant and of `Close` against `Release`. Ejection and removal wake the queued requests. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
+| Unit tests | Config parsing, including `DISCOVERY_MODE`. DNS discovery with a fake resolver (add, remove, NXDOMAIN, temporary errors). The EndpointSlice mapping: ready, `ready` not set, not ready, terminating, terminating and ready, more than one slice, ports by name, unnamed ports, IPv6 and FQDN. The EndpointSlice watch with the client-go fake clientset: the first list, the label and namespace filters, scale up, a pod that becomes ready, a pod that terminates, scale to zero, and the fallback when the list is forbidden. Health changes and passive ejection. The limiter: limits, FIFO order, cancellation, `Close` and `Open`, and stress tests of cancel against grant and of `Close` against `Release`. Ejection and removal wake the queued requests. All policies: distribution, stickiness across replicas, the load bound, the second-choice backend and minimal remapping. Routing-key extraction. |
 | Proxy tests (`httptest` backends) | No buffering: the backend makes one event at a time, and the test reads each event before it lets the backend make the next. Cancellation gets to the backend. Retries on 503 and on connection refused, with the same body. No retry on 400. No retry after the stream starts. 429 with `Retry-After`. The move to a different backend when a queue is full. Cold-start hold and timeout. `/internal/load` values. A backend that hangs: the first-byte timeout and the request timeout, then a retry on a different backend. A stream that stops after 2 tokens: abort after the stream-idle timeout, with no retry. Queued requests on an ejected backend: they complete on a different backend, or wait in the cold-start hold until a new backend appears. |
 | Integration test (`router/integration`) | The real router handler and three `fakellm` backends. Concurrent streams. A backend that stops during the run. A backend that hangs under load (it accepts requests, sends nothing and still passes `/health`): all 24 streams complete, and no slot is lost. Queue overflow. A hold during scale from zero. Client cancellation. |
 
