@@ -316,13 +316,15 @@ The GKE overlay runs 2 router replicas. kind and docker compose run 1. Each repl
 - The scaler signal stays correct. The scaler adds `inflight` and `queued` of all routers. A request that waits inside llama-server counts as `inflight` in its router. Thus the demand is the same as with one router, and the scaler adds replicas at the same demand.
 - 429 starts later: at N × (`MAX_INFLIGHT_PER_BACKEND` + `MAX_QUEUE_PER_BACKEND`) requests for each backend, not at 1 ×.
 
-We keep the limits for each router and do not divide them by N. The reasons:
+The code keeps the limits for each router. It does not divide them by N automatically, because:
 
 - kube-proxy balances **connections**, not requests. A client with keep-alive connections (for example, one gateway or one k6 process) can send most of its requests to one router. With a divided limit, that router uses only 1/N of the slots of each pod, and it returns 429 while slots are free.
 - N changes during a rolling update of the router (a surge pod), and when a router stops. A divided limit is then wrong.
 - The scaler, which decides the capacity, already sees the full demand.
 
-**Recommended setting.** Keep `MAX_INFLIGHT_PER_BACKEND` equal to `--parallel` (4). If a strict limit of 4 requests on each pod is more important than the use of all slots, set `MAX_INFLIGHT_PER_BACKEND` to `--parallel / N` (2 for 2 routers) and `MAX_QUEUE_PER_BACKEND` to 16 / N in the router manifest. Then examine the 429 rate. We did not measure either setting with 2 routers on GKE.
+**Measured on GKE.** With 2 routers and 4 for each router, a waiting request hit the 30 s first-byte timeout, the router ejected a good pod, and 4 requests got 502 ([results/gke-2routers](../../results/gke-2routers/README.md)). A request that waits inside llama-server looks like a dead backend.
+
+**The setting.** The GKE overlay (2 routers) sets `MAX_INFLIGHT_PER_BACKEND` to `--parallel / N` = 2. `MAX_QUEUE_PER_BACKEND` stays 16: the queue is in the router, where requests can still move. The base (1 router) keeps 4. If you change the router replicas, change this value too.
 
 ## 8. Metrics
 
