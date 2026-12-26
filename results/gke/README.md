@@ -1,6 +1,7 @@
 # Results on GKE
 
 These results come from a real GKE cluster on 2026-12-13. The local results (Apple M4) are in [../README.md](../README.md).
+A later run with EndpointSlice discovery and 2 routers is in [../gke-2routers/README.md](../gke-2routers/README.md).
 The scripts are in [bench/gke/](../../bench/gke/). The machine and the settings are in [meta.json](meta.json).
 
 ## Setup
