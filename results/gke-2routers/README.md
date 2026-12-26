@@ -94,4 +94,4 @@ Script: `bench/gke/run_coldstart.sh` and the first pod of the autoscale run. Dat
 
 - The EndpointSlice watch works on GKE. A new pod gets traffic approximately 4 to 5 s after a kill, not 27 to 32 s. The killed pod leaves the routing set at once.
 - The scaler reads and adds the load of 2 routers correctly.
-- With 2 routers and the per-router limit of 4, a pod gets more requests than slots. This caused 4 × 502 in the autoscale test. The limit must change before 2 routers are the default.
+- With 2 routers and the per-router limit of 4, a pod gets more requests than slots. This caused 4 × 502 in the autoscale test. The limit must change before 2 routers are the default. The GKE overlay now sets 2 for each router. A new run had 0 × 502: [../gke-2routers-limit2](../gke-2routers-limit2/README.md).
