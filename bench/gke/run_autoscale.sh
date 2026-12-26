@@ -37,18 +37,25 @@ first=$OUT/first
 ( saved=0
   while :; do
     t=$(now_ms)
-    spec=$(k get deploy llama-server -o jsonpath='{.spec.replicas}' 2>/dev/null)
-    ready=$(k get deploy llama-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+    spec=$(k get deploy llama-server -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+    ready=$(k get deploy llama-server -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
     nodes=$(kubectl --context "$CTX" get nodes -l cloud.google.com/gke-nodepool=llama --no-headers 2>/dev/null | grep -c . || true)
     load=$(routers_load 2>/dev/null || echo '{}')
     printf '%s\t%s\t%s\t%s\t%s\n' "$t" "${spec:-}" "${ready:-0}" "$nodes" "$load" >>"$samples"
     # Save the first pod, its node and its events: the from-zero cold start.
+    # Take the Ready pod, not items[0]: items[0] can be a Pending pod with
+    # no node. A failed kubectl call must not stop the sampler.
     if (( saved == 0 && ${ready:-0} >= 1 )); then
-      pod=$(k get pods -l app=llama-server -o jsonpath='{.items[0].metadata.name}')
-      k get pod "$pod" -o json >"$first.pod.json"
-      kubectl --context "$CTX" get node "$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')" -o json >"$first.node.json"
-      k get events --field-selector involvedObject.name="$pod" -o json >"$first.events.json"
-      saved=1
+      pod=$(k get pods -l app=llama-server -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.metadata.name}{"\n"}{end}' 2>/dev/null | head -1 || true)
+      node=$([[ -n $pod ]] && k get pod "$pod" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)
+      if [[ -n $node ]] &&
+         k get pod "$pod" -o json >"$first.pod.json" &&
+         kubectl --context "$CTX" get node "$node" -o json >"$first.node.json" &&
+         k get events --field-selector involvedObject.name="$pod" -o json >"$first.events.json"; then
+        saved=1
+      else
+        rm -f "$first".*.json
+      fi
     fi
     sleep 2
   done ) &
@@ -72,7 +79,7 @@ k logs deploy/scaler --since=1h >"$OUT/scaler.log" 2>&1 || true
 # first byte is the end of the first successful request minus its
 # http_req_receiving time (k6 sample times are request end times).
 COLD_CSV=${COLD_CSV:-$RESULTS/coldstart.csv}
-if [[ -f $first.pod.json ]]; then
+if [[ -s $first.pod.json && -s $first.node.json ]]; then
   [[ -f $COLD_CSV ]] || echo "run,kind,start_utc,ttfb_s,total_s,http_code,scaler_decision_s,node_created_s,node_ready_s,pod_scheduled_s,image_pull_s,container_started_s,pod_ready_s,node_name" >"$COLD_CSV"
   t0=$(head -1 "$samples" | cut -f1)
   spec_t=$(awk -F'\t' '$2>=1 {print $1; exit}' "$samples")
