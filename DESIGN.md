@@ -128,7 +128,7 @@ The interfaces between the components are in [docs/CONTRACT.md](docs/CONTRACT.md
 
 **Where the state is.** The router keeps all request state in memory: the queues, the in-flight counts and the health of each backend. The scaler keeps only a short history of load samples. The model servers keep their KV caches. Nothing uses a database.
 
-**Why one number appears in three places.** The model server has 4 slots (`LLAMA_ARG_N_PARALLEL=4`). The router sends a maximum of 4 requests to each backend (`MAX_INFLIGHT_PER_BACKEND=4`). The scaler targets a demand of 4 for each replica (`TARGET_PER_REPLICA=4`). If you change one of these values, change all three.
+**Why one number appears in three places.** The model server has 4 slots (`LLAMA_ARG_N_PARALLEL=4`). The router sends a maximum of 4 requests to each backend (`MAX_INFLIGHT_PER_BACKEND=4`). The scaler targets a demand of 4 for each replica (`TARGET_PER_REPLICA=4`). If you change one of these values, change all three. With N routers, the router value is 4 / N (5.22).
 
 ## 4. Request lifecycle
 
@@ -866,13 +866,17 @@ A lower bound is safe for a scale-up: the real demand is at least this high. It 
 
 **The hash ring.** `prefix-hash` must send a key to the same pod from each router. The hash is SHA-256, the same in each process (5.3). The ring depends only on the set of addresses: the router sorts the addresses and the ring points. A test builds two pools that find the backends in different orders and checks that each key has the same home.
 
-**The per-router limits (a known tradeoff).** `MAX_INFLIGHT_PER_BACKEND`, `MAX_QUEUE_PER_BACKEND` and the bounded-load capacity are for each router. With N routers, a backend can get up to N × 4 requests at the same time. llama-server runs 4 and keeps the others in its own queue. We keep the limits for each router, and we do not divide them by N:
+**The per-router limits (a known tradeoff).** `MAX_INFLIGHT_PER_BACKEND`, `MAX_QUEUE_PER_BACKEND` and the bounded-load capacity are for each router. With N routers, a backend can get up to N × 4 requests at the same time. llama-server runs 4 and keeps the others in its own queue. The code keeps the limits for each router. It does not divide them by N automatically:
 
 - kube-proxy balances connections, not requests. A client with keep-alive connections can send most requests to one router. A divided limit would then leave slots free and return 429 too early.
 - N changes during a rollout (a surge pod) and when a router stops. A divided limit is then wrong.
 - The scaler signal stays correct. A request that waits inside llama-server counts as `inflight` in its router, so the summed demand is the same as with one router.
 
-The cost: with 2 routers, some requests can wait inside llama-server, where the router cannot move them. 429 starts at 2 × the capacity of one router. The bounded-load cap is approximate. **Recommended setting:** keep `MAX_INFLIGHT_PER_BACKEND` = `--parallel` = 4. If a strict limit on each pod is more important than the use of all slots, set it to `--parallel / N` by hand. We did not measure either setting with 2 routers.
+The cost: with 2 routers, some requests can wait inside llama-server, where the router cannot move them. 429 starts at 2 × the capacity of one router. The bounded-load cap is approximate.
+
+**Measured: this cost is real.** In the GKE autoscale run with 2 routers and 4 for each router ([results/gke-2routers](results/gke-2routers/README.md)), the one ready pod got 8 requests. 4 waited inside llama-server. One of them hit the 30 s first-byte timeout, and passive ejection (5.7) removed a good pod from one router. That router then had no backends, and 4 requests got 502.
+
+**The setting.** The GKE overlay sets `MAX_INFLIGHT_PER_BACKEND` = `--parallel / N` = 4 / 2 = 2. Thus no request waits inside llama-server. The cost: a router that gets most of the connections can use only 2 slots of each pod, and it returns 429 earlier. If you change the router replicas, change this value too. The base (1 router) keeps 4.
 
 **Other changes for several routers.**
 
@@ -887,7 +891,7 @@ The cost: with 2 routers, some requests can wait inside llama-server, where the 
 | DNS A records of `router-headless` in the scaler | No RBAC. But the DNS records contain only ready pods. A terminating router with running streams then disappears from the sum without a sign. NodeLocal DNSCache can also keep an old answer for up to 30 s (deploy.md). |
 | A client-go watch (informer) on EndpointSlices | Also correct. But it needs `watch` in the Role and a cache that can be late. A list each 2 s is simpler and is a very small load on the API server. |
 | Shared state between routers (for example, Redis) | A global view for the limits and for bounded loads. But it adds a dependency and a network call to each request (5.3, section 9). |
-| Divide the limits by the router count | See the per-router limits above. |
+| Divide the limits by the router count in the code | N changes during a rollout and when a router stops. We set 4 / N by hand in the GKE overlay (see the per-router limits above). |
 | Scale down on partial data, with the missing router counted as 0 | A router that does not answer could then cause a scale-down under load. |
 
 **Tradeoff.**

@@ -29,6 +29,25 @@ patches:
         path: /spec/replicas
         value: 2
 
+  # Two routers share the 4 slots of each llama-server pod: each router sends
+  # a maximum of 2 requests to a pod (2 routers x 2 = --parallel 4). With 4 for
+  # each router, a pod got 8 requests; 4 waited inside llama-server, hit the
+  # 30 s first-byte timeout, and the router ejected a good pod (502s in
+  # results/gke-2routers). If you change the router replicas, change this
+  # value too. See "Several router replicas" in DESIGN.md.
+  - target: {kind: Deployment, name: router}
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: router}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: router
+                env:
+                  - {name: MAX_INFLIGHT_PER_BACKEND, value: "2"}
+
   # llama-server runs only on the "llama" node pool (e2-standard-4,
   # autoscaled from 0). That pool has the taint workload=llama:NoSchedule,
   # so no other pod uses its CPUs. The router, the scaler and Prometheus stay

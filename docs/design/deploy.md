@@ -108,7 +108,7 @@ We selected one pod for each node, with 1.25 CPU and `LLAMA_ARG_THREADS=1`. The 
 - **Guaranteed QoS.** `requests` equal `limits` for CPU and memory. The kubelet evicts this pod last.
 - **Memory is 2 GiB.** The model is 491 MB (mmap). The KV cache is 96 MiB. The prompt cache has a limit of 512 MiB (`LLAMA_ARG_CACHE_RAM`). The idle server uses 385 MiB. An e2-standard-2 has approximately 6 GB allocatable memory.
 
-`--parallel` stays 4. Thus the router `MAX_INFLIGHT_PER_BACKEND` and the scaler `TARGET_PER_REPLICA` stay 4 also. These three values must always be equal.
+`--parallel` stays 4. Thus the scaler `TARGET_PER_REPLICA` stays 4 also. The router `MAX_INFLIGHT_PER_BACKEND` is `--parallel` divided by the number of routers: 4 in the base (1 router), 2 in the GKE overlay (2 routers). The routers together then send a maximum of 4 requests to a pod. See "Several router replicas" in DESIGN.md.
 
 One thread gives less throughput for each pod than 3 threads. The 4 slots still share each read of the weights (continuous batching). Thus the throughput for each CPU is approximately the same.
 
