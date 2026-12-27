@@ -42,16 +42,20 @@ type Limiter struct {
 	// Acquire refuses new requests at once. Requests that already hold a
 	// slot finish normally and call Release.
 	closed bool
+	// owner is the backend of this limiter (nil in limiter-only tests).
+	owner *Backend
 }
 
-// waiter is one queued request. Release or Close sets err and then closes
-// ready, both under Limiter.mu. The waiter reads err only after it sees
-// ready closed, so the close orders the write before the read (no data
-// race), and err tells it what happened: nil means "you own a slot",
+// waiter is one queued request. Release, handOff or Close sets err and
+// slot and then closes ready, all under the Limiter.mu of the queue. The
+// waiter reads them only after it sees ready closed, so the close orders
+// the writes before the reads (no data race). err nil means "you own a
+// slot on slot": the same limiter, or another one after handOff.
 // ErrBackendGone means "route again".
 type waiter struct {
 	ready chan struct{}
 	err   error
+	slot  *Limiter
 }
 
 // NewLimiter returns a Limiter. maxInflight must be at least 1.
@@ -59,26 +63,28 @@ func NewLimiter(maxInflight, maxQueue int) *Limiter {
 	return &Limiter{maxInflight: maxInflight, maxQueue: maxQueue}
 }
 
-// Acquire takes a slot, waiting in the queue if needed. It returns
-// ErrQueueFull without waiting if the queue is full, and ctx.Err() if ctx
-// ends first (the client went away). On a nil return the caller must call
-// Release exactly once.
-func (l *Limiter) Acquire(ctx context.Context) error {
+// Acquire takes a slot, waiting in the queue if needed. It returns the
+// limiter that gave the slot: l, or another limiter if the pool moved the
+// queued request (handOff). It returns ErrQueueFull without waiting if the
+// queue is full, and ctx.Err() if ctx ends first (the client went away).
+// On a nil error the caller must call Release on the returned limiter
+// exactly once.
+func (l *Limiter) Acquire(ctx context.Context) (*Limiter, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
-		return ErrBackendGone
+		return nil, ErrBackendGone
 	}
 	// Take a free slot only if nobody is waiting, otherwise a newcomer
 	// could overtake the queue.
 	if l.inflight < l.maxInflight && l.waiters.Len() == 0 {
 		l.inflight++
 		l.mu.Unlock()
-		return nil
+		return l, nil
 	}
 	if l.waiters.Len() >= l.maxQueue {
 		l.mu.Unlock()
-		return ErrQueueFull
+		return nil, ErrQueueFull
 	}
 	w := &waiter{ready: make(chan struct{})}
 	elem := l.waiters.PushBack(w)
@@ -86,7 +92,7 @@ func (l *Limiter) Acquire(ctx context.Context) error {
 
 	select {
 	case <-w.ready:
-		return w.err
+		return w.slot, w.err
 	case <-ctx.Done():
 	}
 
@@ -98,13 +104,13 @@ func (l *Limiter) Acquire(ctx context.Context) error {
 		l.mu.Unlock()
 		if w.err == nil {
 			// We own a slot that nobody will use: pass it on.
-			l.Release()
+			w.slot.Release()
 		}
 	default:
 		l.waiters.Remove(elem)
 		l.mu.Unlock()
 	}
-	return ctx.Err()
+	return nil, ctx.Err()
 }
 
 // Close takes the backend out of service: every queued request is woken
@@ -140,6 +146,7 @@ func (l *Limiter) Release() {
 	if front := l.waiters.Front(); front != nil {
 		w := l.waiters.Remove(front).(*waiter)
 		w.err = nil // the slot passes to w; inflight does not change
+		w.slot = l
 		close(w.ready)
 		return
 	}
@@ -147,6 +154,38 @@ func (l *Limiter) Release() {
 		panic("backend: Release without Acquire")
 	}
 	l.inflight--
+}
+
+// reserve takes a free slot for a request in the queue of another
+// backend (Pool.Rebalance). It succeeds only if the limiter is open, a slot
+// is free and nobody waits here. The caller gives the slot away with
+// handOff, or frees it with Release.
+func (l *Limiter) reserve() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.inflight >= l.maxInflight || l.waiters.Len() > 0 {
+		return false
+	}
+	l.inflight++
+	return true
+}
+
+// handOff gives a slot reserved on to to the oldest request in the queue
+// of l. That request wakes up with the slot on to, and sends to that
+// backend. It returns false if nobody waits. A queued request has sent
+// nothing yet, so it is safe to move it.
+func (l *Limiter) handOff(to *Limiter) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	front := l.waiters.Front()
+	if front == nil {
+		return false
+	}
+	w := l.waiters.Remove(front).(*waiter)
+	w.err = nil
+	w.slot = to
+	close(w.ready)
+	return true
 }
 
 // Inflight is the number of requests holding a slot.

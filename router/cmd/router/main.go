@@ -58,6 +58,11 @@ func run() error {
 	})
 	go disc.Run(bg, pool.Update)
 
+	m := metrics.New()
+	if cfg.RebalanceInterval > 0 {
+		go pool.RunRebalance(bg, cfg.RebalanceInterval, func(n int) { m.Moved.Add(float64(n)) })
+	}
+
 	pol, err := policy.New(cfg.Policy, cfg.PrefixHashLoadFactor)
 	if err != nil {
 		return err
@@ -65,7 +70,7 @@ func run() error {
 	mux := proxy.NewServer(proxy.Options{
 		Pool:             pool,
 		Policy:           pol,
-		Metrics:          metrics.New(),
+		Metrics:          m,
 		PrefixKeyBytes:   cfg.PrefixHashKeyBytes,
 		RetryAfter:       cfg.RetryAfter,
 		MaxRetries:       cfg.MaxRetries,

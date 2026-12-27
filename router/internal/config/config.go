@@ -58,7 +58,10 @@ type Config struct {
 	// MaxQueuePerBackend; beyond that the router answers 429.
 	MaxInflightPerBackend int
 	MaxQueuePerBackend    int
-	RetryAfter            time.Duration
+	// RebalanceInterval is how often queued requests move to idle
+	// backends (Pool.Rebalance). 0 turns it off.
+	RebalanceInterval time.Duration
+	RetryAfter        time.Duration
 
 	// ColdStartTimeout is how long a request is held when there are zero
 	// healthy backends (scale-from-zero) before the router gives up with 503.
@@ -132,6 +135,7 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&c.Policy, "policy", stringEnv("ROUTING_POLICY", PolicyLeastOutstanding), "round-robin | least-outstanding | prefix-hash (env ROUTING_POLICY)")
 	fs.IntVar(&c.MaxInflightPerBackend, "max-inflight", envInt("MAX_INFLIGHT_PER_BACKEND", 4), "concurrent requests per backend; match llama-server --parallel (env MAX_INFLIGHT_PER_BACKEND)")
 	fs.IntVar(&c.MaxQueuePerBackend, "max-queue", envInt("MAX_QUEUE_PER_BACKEND", 16), "waiting requests per backend before 429 (env MAX_QUEUE_PER_BACKEND)")
+	fs.DurationVar(&c.RebalanceInterval, "rebalance-interval", envDur("REBALANCE_INTERVAL", 100*time.Millisecond), "how often queued requests move to idle backends; 0 = off (env REBALANCE_INTERVAL)")
 	fs.DurationVar(&c.RetryAfter, "retry-after", envDur("RETRY_AFTER", time.Second), "Retry-After sent with 429 (env RETRY_AFTER)")
 	fs.DurationVar(&c.ColdStartTimeout, "cold-start-timeout", envDur("COLD_START_TIMEOUT", 180*time.Second), "hold time when no backend is healthy (env COLD_START_TIMEOUT)")
 	fs.DurationVar(&c.HealthInterval, "health-interval", envDur("HEALTH_CHECK_INTERVAL", time.Second), "backend /health poll interval (env HEALTH_CHECK_INTERVAL)")
@@ -192,6 +196,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxInflightPerBackend < 1 {
 		errs = append(errs, errors.New("MAX_INFLIGHT_PER_BACKEND must be >= 1"))
+	}
+	if c.RebalanceInterval < 0 {
+		errs = append(errs, errors.New("REBALANCE_INTERVAL must be >= 0"))
 	}
 	if c.MaxQueuePerBackend < 0 {
 		errs = append(errs, errors.New("MAX_QUEUE_PER_BACKEND must be >= 0"))

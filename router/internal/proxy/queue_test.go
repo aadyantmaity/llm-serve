@@ -118,3 +118,76 @@ func TestFullBackendSpillsOver(t *testing.T) {
 		}
 	}
 }
+
+// pickAddr is a policy that always picks the backend with one address.
+type pickAddr string
+
+func (p pickAddr) Name() string { return "pick-addr" }
+func (p pickAddr) Pick(bs []*backend.Backend, _ string) *backend.Backend {
+	for _, b := range bs {
+		if b.Addr == string(p) {
+			return b
+		}
+	}
+	return bs[0]
+}
+
+// TestQueuedRequestMovesToIdleBackend: the policy puts the request in the
+// queue of a busy backend while another backend is idle. Rebalance moves
+// it, the idle backend serves it, and the slot is freed there.
+func TestQueuedRequestMovesToIdleBackend(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	busy := newBackend(t, func(w http.ResponseWriter, r *http.Request) { <-release })
+	idle := newBackend(t, func(w http.ResponseWriter, r *http.Request) {})
+	pool := backend.NewPool(t.Context(), testHealth, backend.Limits{MaxInflight: 1, MaxQueue: 4})
+	pool.Update([]string{busy.URL, idle.URL})
+	s := NewServer(Options{Pool: pool, Policy: pickAddr(busy.URL), Metrics: metrics.New(), PrefixKeyBytes: 512, RetryAfter: time.Second})
+	eventuallyHealthy(t, s, 2)
+	router := httptest.NewServer(s.Handler())
+	defer router.Close()
+
+	var busyB, idleB *backend.Backend
+	for _, b := range pool.All() {
+		if b.Addr == busy.URL {
+			busyB = b
+		} else {
+			idleB = b
+		}
+	}
+	busyB.Acquire(t.Context()) // the running request on busy
+	defer busyB.Release()
+
+	got := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.Post(router.URL+"/v1/completions", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Error(err)
+			close(got)
+			return
+		}
+		got <- resp
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for busyB.Queued() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the request did not queue on the busy backend")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if n := pool.Rebalance(); n != 1 {
+		t.Fatalf("Rebalance moved %d, want 1", n)
+	}
+	resp := <-got
+	if resp == nil {
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Backend") != idle.URL {
+		t.Fatalf("got %d from %q, want 200 from the idle backend", resp.StatusCode, resp.Header.Get("X-Backend"))
+	}
+	if idleB.Inflight() != 0 || busyB.Inflight() != 1 {
+		t.Fatalf("inflight idle %d busy %d, want 0 and 1", idleB.Inflight(), busyB.Inflight())
+	}
+}

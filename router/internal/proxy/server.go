@@ -344,15 +344,17 @@ func exclude(bs, skip []*backend.Backend) []*backend.Backend {
 // least loaded backend.
 func (s *Server) acquire(ctx context.Context, candidates []*backend.Backend, key string) (*backend.Backend, error) {
 	start := time.Now()
-	b := s.policy.Pick(candidates, key)
-	err := b.Acquire(ctx)
+	// Acquire returns the backend that gave the slot. It is not always the
+	// picked one: Pool.Rebalance can move a queued request to an idle backend.
+	picked := s.policy.Pick(candidates, key)
+	b, err := picked.Acquire(ctx)
 	// ErrBackendGone (the backend left the routing set before or while
 	// the request waited) goes back to serve, which routes the request
 	// again through the policy. ErrQueueFull overflows to the others.
 	if errors.Is(err, backend.ErrQueueFull) {
 		others := make([]*backend.Backend, 0, len(candidates))
 		for _, c := range candidates {
-			if c != b {
+			if c != picked {
 				others = append(others, c)
 			}
 		}
@@ -360,8 +362,7 @@ func (s *Server) acquire(ctx context.Context, candidates []*backend.Backend, key
 		// Stop at the first backend that does not say "full". If it says
 		// ErrBackendGone, serve routes the request again.
 		for _, o := range others {
-			if err = o.Acquire(ctx); !errors.Is(err, backend.ErrQueueFull) {
-				b = o
+			if b, err = o.Acquire(ctx); !errors.Is(err, backend.ErrQueueFull) {
 				break
 			}
 		}

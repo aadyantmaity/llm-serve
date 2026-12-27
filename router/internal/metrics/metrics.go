@@ -58,6 +58,9 @@ type Metrics struct {
 	// Rerouted counts queued requests that were routed again because
 	// their backend left the routing set.
 	Rerouted prometheus.Counter
+	// Moved counts queued requests that moved to an idle backend
+	// (Pool.Rebalance).
+	Moved prometheus.Counter
 	// Timeouts counts backend timeouts by kind: connect, first_byte,
 	// request or stream_idle.
 	Timeouts *prometheus.CounterVec
@@ -101,6 +104,10 @@ func New() *Metrics {
 			Name: "router_rerouted_total",
 			Help: "Queued requests routed again because their backend was ejected, became unhealthy or was removed.",
 		}),
+		Moved: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "router_queue_moves_total",
+			Help: "Queued requests moved to a backend with a free slot and no queue.",
+		}),
 		Timeouts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "router_backend_timeouts_total",
 			Help: "Backend attempts stopped by a router timeout, by kind: connect, first_byte, request, stream_idle.",
@@ -111,7 +118,7 @@ func New() *Metrics {
 		}, []string{"reason"}),
 	}
 	m.Registry.MustRegister(
-		m.Requests, m.Duration, m.TTFB, m.QueueWait, m.InFlight, m.Retries, m.Rerouted, m.Timeouts, m.Rejected,
+		m.Requests, m.Duration, m.TTFB, m.QueueWait, m.InFlight, m.Retries, m.Rerouted, m.Moved, m.Timeouts, m.Rejected,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)

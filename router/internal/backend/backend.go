@@ -46,11 +46,22 @@ func New(addr string, limits Limits) (*Backend, error) {
 	if limits.MaxInflight < 1 {
 		limits.MaxInflight = 1
 	}
-	return &Backend{Addr: addr, URL: u, limiter: NewLimiter(limits.MaxInflight, limits.MaxQueue)}, nil
+	b := &Backend{Addr: addr, URL: u, limiter: NewLimiter(limits.MaxInflight, limits.MaxQueue)}
+	b.limiter.owner = b
+	return b, nil
 }
 
-// Acquire waits for a slot on b. See Limiter.Acquire.
-func (b *Backend) Acquire(ctx context.Context) error { return b.limiter.Acquire(ctx) }
+// Acquire waits for a slot on b. It returns the backend that gave the
+// slot: b, or another backend if Pool.Rebalance moved the request while it
+// waited in the queue of b. The caller sends the request to the returned
+// backend and calls Release on it. See Limiter.Acquire.
+func (b *Backend) Acquire(ctx context.Context) (*Backend, error) {
+	l, err := b.limiter.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return l.owner, nil
+}
 
 // Release frees a slot taken by Acquire.
 func (b *Backend) Release() { b.limiter.Release() }

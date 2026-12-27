@@ -12,17 +12,17 @@ func TestLimiterBounds(t *testing.T) {
 	l := NewLimiter(2, 1)
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
-		if err := l.Acquire(ctx); err != nil {
+		if err := acq(l, ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Third request waits in the queue.
 	got := make(chan error, 1)
-	go func() { got <- l.Acquire(ctx) }()
+	go func() { got <- acq(l, ctx) }()
 	eventually(t, "one queued", func() bool { return l.Queued() == 1 })
 
 	// Fourth is refused at once.
-	if err := l.Acquire(ctx); !errors.Is(err, ErrQueueFull) {
+	if err := acq(l, ctx); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("err = %v, want ErrQueueFull", err)
 	}
 
@@ -43,7 +43,7 @@ func TestLimiterBounds(t *testing.T) {
 func TestLimiterFIFO(t *testing.T) {
 	l := NewLimiter(1, 10)
 	ctx := context.Background()
-	l.Acquire(ctx)
+	acq(l, ctx)
 
 	var mu sync.Mutex
 	var order []int
@@ -52,7 +52,7 @@ func TestLimiterFIFO(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			l.Acquire(ctx)
+			acq(l, ctx)
 			mu.Lock()
 			order = append(order, i)
 			mu.Unlock()
@@ -72,11 +72,11 @@ func TestLimiterFIFO(t *testing.T) {
 
 func TestLimiterCancelWhileQueued(t *testing.T) {
 	l := NewLimiter(1, 5)
-	l.Acquire(context.Background())
+	acq(l, context.Background())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	got := make(chan error, 1)
-	go func() { got <- l.Acquire(ctx) }()
+	go func() { got <- acq(l, ctx) }()
 	eventually(t, "queued", func() bool { return l.Queued() == 1 })
 	cancel()
 	if err := <-got; !errors.Is(err, context.Canceled) {
@@ -102,7 +102,7 @@ func TestLimiterCancelRace(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%5)*100*time.Microsecond)
 			defer cancel()
-			if l.Acquire(ctx) == nil {
+			if acq(l, ctx) == nil {
 				time.Sleep(50 * time.Microsecond)
 				l.Release()
 			}
@@ -117,11 +117,11 @@ func TestLimiterCancelRace(t *testing.T) {
 func TestLimiterCloseWakesWaiters(t *testing.T) {
 	l := NewLimiter(1, 5)
 	ctx := context.Background()
-	l.Acquire(ctx) // the running request
+	acq(l, ctx) // the running request
 
 	errs := make(chan error, 3)
 	for i := 0; i < 3; i++ {
-		go func() { errs <- l.Acquire(ctx) }()
+		go func() { errs <- acq(l, ctx) }()
 	}
 	eventually(t, "3 queued", func() bool { return l.Queued() == 3 })
 
@@ -134,12 +134,12 @@ func TestLimiterCloseWakesWaiters(t *testing.T) {
 	if l.Inflight() != 1 || l.Queued() != 0 {
 		t.Fatalf("inflight=%d queued=%d, want the running request untouched", l.Inflight(), l.Queued())
 	}
-	if err := l.Acquire(ctx); !errors.Is(err, ErrBackendGone) {
+	if err := acq(l, ctx); !errors.Is(err, ErrBackendGone) {
 		t.Fatalf("Acquire on a closed limiter = %v", err)
 	}
 	l.Release() // the running request finishes normally
 	l.Open()
-	if err := l.Acquire(ctx); err != nil {
+	if err := acq(l, ctx); err != nil {
 		t.Fatalf("Acquire after Open = %v", err)
 	}
 	l.Release()
@@ -180,7 +180,7 @@ func TestLimiterCloseRace(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7)*50*time.Microsecond)
 			defer cancel()
-			if l.Acquire(ctx) == nil {
+			if acq(l, ctx) == nil {
 				time.Sleep(30 * time.Microsecond)
 				l.Release()
 			}
@@ -192,4 +192,10 @@ func TestLimiterCloseRace(t *testing.T) {
 	if l.Inflight() != 0 || l.Queued() != 0 {
 		t.Fatalf("after all done: inflight=%d queued=%d", l.Inflight(), l.Queued())
 	}
+}
+
+// acq is Acquire for tests that use one limiter: the slot is always on l.
+func acq(l *Limiter, ctx context.Context) error {
+	_, err := l.Acquire(ctx)
+	return err
 }

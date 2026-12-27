@@ -181,6 +181,65 @@ func (p *Pool) MarkFailed(b *Backend) {
 	}
 }
 
+// Rebalance moves queued requests to backends that are idle. A backend is
+// idle when it is healthy, has a free slot and has no queue. For each free
+// slot, it takes the oldest request from the longest queue. It returns the
+// number of requests it moved.
+//
+// Why: a request joins the queue of one backend when it arrives, and it
+// stays there. Without this, the requests that queue during a cold start
+// wait for the first pod, also when new pods are free (measured on GKE,
+// results/gke-2routers-limit2). The cost: a moved request can lose the
+// prompt cache of its prefix-hash home. It moves only when it would
+// otherwise wait, so that is a good trade.
+//
+// The pool never holds two limiter locks at once: reserve, handOff and
+// Release each lock one limiter.
+func (p *Pool) Rebalance() int {
+	healthy := p.Healthy()
+	moved := 0
+	for _, idle := range healthy {
+		for idle.limiter.reserve() {
+			busy := longestQueue(healthy)
+			if busy == nil || !busy.limiter.handOff(idle.limiter) {
+				idle.limiter.Release() // nobody to move: free the slot
+				break
+			}
+			moved++
+		}
+	}
+	return moved
+}
+
+// RunRebalance calls Rebalance each interval until ctx ends. onMove gets
+// the number of moved requests (for a metric); it can be nil.
+func (p *Pool) RunRebalance(ctx context.Context, interval time.Duration, onMove func(n int)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if n := p.Rebalance(); n > 0 && onMove != nil {
+			onMove(n)
+		}
+	}
+}
+
+// longestQueue returns the backend with the most queued requests, or nil
+// if no backend has a queue.
+func longestQueue(bs []*Backend) *Backend {
+	var best *Backend
+	for _, b := range bs {
+		if q := b.Queued(); q > 0 && (best == nil || q > best.Queued()) {
+			best = b
+		}
+	}
+	return best
+}
+
 func (p *Pool) healthLoop(ctx context.Context, b *Backend) {
 	ticker := time.NewTicker(p.health.Interval)
 	defer ticker.Stop()
