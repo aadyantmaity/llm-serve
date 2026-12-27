@@ -163,6 +163,17 @@ A request that gets `ErrBackendGone` sent no bytes to the backend. Thus, the rou
 
 **The race between `Release` and `Close`.** Each queued request has a `waiter` with a channel and an error field. `Release` sets the error to nil and closes the channel: the request now has a slot. `Close` sets the error to `ErrBackendGone` and closes the channel: the request has no slot. Both functions change the waiter under the limiter lock. If the client disconnects at the same time, the request reads the error field. It gives the slot to the next request only if `Release` woke it. A stress test with `-race` runs `Close`, `Open`, `Release` and cancellations at the same time and finds no lost slot.
 
+**Moving queued requests to idle backends.** A request joins the queue of one backend when it arrives. Without help, it stays there, also when a new backend becomes healthy and is idle. Thus `Pool.RunRebalance` calls `Pool.Rebalance` each `REBALANCE_INTERVAL` (default 100 ms, 0 turns it off):
+
+- For each healthy backend, `Limiter.reserve` takes a free slot if the limiter is open, a slot is free and no request waits there.
+- `Limiter.handOff` gives that slot to the oldest request in the longest queue. The waiter wakes with `err = nil` and `slot` = the new limiter.
+- If no request waits anywhere, the pool frees the reserved slot with `Release`.
+- `Backend.Acquire` returns the backend that gave the slot. The proxy sends the request there and calls `Release` on it.
+- The pool locks one limiter at a time, never two. Thus no lock-order problem can occur.
+- If the client disconnects at the moment of the move, the request frees the slot on the new backend (`w.slot.Release()`). A test covers this case.
+
+`router_queue_moves_total` counts the moves. Measured reason: on GKE, 32 requests stayed in the queue of the first pod while 2 new pods were almost idle ([results/gke-2routers-limit2](../../results/gke-2routers-limit2/README.md)).
+
 **Lock order.** The pool changes the health of a backend and opens or closes its limiter in one critical section. Thus, the routing set and the limiter state agree. The lock order is: first the pool lock, then the limiter lock. The limiter never takes the pool lock.
 
 **The limits are for each router.** `MAX_INFLIGHT_PER_BACKEND` and `MAX_QUEUE_PER_BACKEND` limit the requests of **one router** on one backend. With N routers, one backend can get up to N × `MAX_INFLIGHT_PER_BACKEND` requests at the same time. Section 7a gives the effect and the recommended setting.
@@ -342,6 +353,7 @@ The code keeps the limits for each router. It does not divide them by N automati
 | `router_retries_total` | counter | `reason` | `connect`, `status_502`, `status_503`, `timeout_first_byte`, `timeout_request`. |
 | `router_backend_timeouts_total` | counter | `kind` | Backend timeouts: `connect`, `first_byte`, `request`, `stream_idle` (section 5a). |
 | `router_rerouted_total` | counter | | Queued requests that the router routed again, because their backend left the routing set (section 4). |
+| `router_queue_moves_total` | counter | | Queued requests that moved to a backend with a free slot and no queue (section 4). |
 | `router_rejected_total` | counter | `reason` | `queue_full` (429) and `cold_start_timeout` (503). |
 
 **Buckets.** The default Prometheus buckets (5ms to 10s) are for web APIs. A completion from a 0.5B model on a CPU takes from approximately 100ms (a few tokens) to more than one minute. Hundreds of tokens, or a queue wait, take that long. A cold-start hold can continue for 180s. Thus, the router uses these buckets:
@@ -379,6 +391,7 @@ The router reads environment variables. Flags override them (see `router -h`).
 | `ROUTING_POLICY` | `-policy` | `least-outstanding` | `round-robin`, `least-outstanding` or `prefix-hash`. |
 | `MAX_INFLIGHT_PER_BACKEND` | `-max-inflight` | `4` | Make it equal to `--parallel` of llama-server. |
 | `MAX_QUEUE_PER_BACKEND` | `-max-queue` | `16` | |
+| `REBALANCE_INTERVAL` | `-rebalance-interval` | `100ms` | How often queued requests move to idle backends. `0` turns it off. |
 | `RETRY_AFTER` | `-retry-after` | `1s` | The `Retry-After` value on 429. |
 | `COLD_START_TIMEOUT` | `-cold-start-timeout` | `180s` | Also accepts seconds as a number (`180`). |
 | `HEALTH_CHECK_INTERVAL` | `-health-interval` | `1s` | |

@@ -31,4 +31,4 @@ The TTFT is high in both runs (p50 about 100 s), and the cause is not the router
 
 The router puts a request in the queue of one backend when the request arrives. It moves a queued request only when its backend is ejected or removed (`backend/pool.go`). A new backend gets only new requests. Thus the requests that arrived during the cold start wait for the first pod, also when 2 other pods are free.
 
-A fix: when a backend has a free slot and its queue is empty, it takes the oldest request from the longest queue of another backend. This is not done.
+A fix: when a backend has a free slot and its queue is empty, it takes the oldest request from the longest queue of another backend. This is now done (`Pool.Rebalance`, DESIGN.md 5.5). It is not measured on GKE yet.

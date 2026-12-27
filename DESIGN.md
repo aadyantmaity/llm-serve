@@ -360,6 +360,17 @@ capacity = ceil(c × (total load + 1) / n)        c = PREFIX_HASH_LOAD_FACTOR = 
 
 **Tradeoff.** An overflowed `prefix-hash` request goes to a backend that does not have its prefix. That request gets no cache hit. Bounded loads usually move the key before its home queue is full, so overflow is rare.
 
+**Later: queued requests move to idle backends.** Overflow acts only when a request arrives. A request that is already in a queue stayed there. On GKE, the requests that queued during a cold start waited for the first pod while 2 new pods were almost idle: 32 queued and 4 in flight with 3 healthy pods, and a TTFT p50 of approximately 100 s ([results/gke-2routers-limit2](results/gke-2routers-limit2/README.md)).
+
+Now the pool calls `Rebalance` each `REBALANCE_INTERVAL` (default 100 ms). For each healthy backend with a free slot and no queue, it takes the oldest request from the longest queue and gives it that slot. The request has sent nothing, so the move is safe. `router_queue_moves_total` counts the moves. Details: [router.md, section 4](docs/design/router.md#4-queueing-model).
+
+| Option | Why not |
+|---|---|
+| Wake the queued request and route it again through the policy | The policy can select the same busy backend again, and the request then goes to the end of the queue. |
+| Move requests at once when a slot becomes free (no ticker) | Faster by up to 100 ms, but `Release` must then find and lock a second limiter. The ticker keeps one lock at a time. 100 ms is small next to a request of many seconds. |
+
+**Tradeoff.** A moved `prefix-hash` request leaves its home backend and gets no cache hit. It moves only when it would otherwise wait for a slot while another backend is idle.
+
 ### 5.6 Retry only before the first byte
 
 **Decision.** The router retries an attempt on a different backend only when all of these conditions are true. Details: [router.md, section 5](docs/design/router.md#5-retries).
