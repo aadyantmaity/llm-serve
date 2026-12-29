@@ -195,4 +195,21 @@ For one unattended benchmark run that always ends with `make down`, run `make be
 
 ## Results
 
-The benchmark results are not available yet. When the benchmarks are complete, refer to [results/README.md](results/README.md).
+These results come from GKE, with a maximum of 3 model servers. Each model server has one CPU thread, so the absolute times are high. Compare the values with each other.
+
+| Test | Result |
+|---|---|
+| Time to first token in multi-turn chats (median, 2 sessions each minute) | `prefix-hash` **2.0 s**, `least-outstanding` 18.9 s, `round-robin` 27.8 s |
+| Prompt tokens served from the KV cache (same test) | `prefix-hash` **71%**, `least-outstanding` 46%, `round-robin` 38% |
+| Scale from zero, the node must start first | First byte after 84.7 s (median of 3 runs) |
+| Scale from zero, the node is ready | First byte after 5.2 s (median of 3 runs) |
+| One of 3 model servers is killed under load | The replacement receives requests after **4 to 5 s** with the EndpointSlice watch, and after 27 to 32 s with DNS. 2 of 91 requests failed with the watch, and 1 of 92 with DNS. |
+| Batching on one model server | 4 slots give 43% more output tokens each second than 1 slot |
+
+The router adds less than 0.3 ms to the time to first token. This value comes from a local test with a fake backend.
+
+Each test has only 2 or 3 runs. For the methods, the limits and the problems that the tests found, refer to:
+
+- [results/gke/README.md](results/gke/README.md): the main GKE run
+- [results/gke-2routers/README.md](results/gke-2routers/README.md): the EndpointSlice watch and 2 routers
+- [results/README.md](results/README.md): the local tests
